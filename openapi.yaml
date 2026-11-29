@@ -1209,9 +1209,13 @@ paths:
       summary: Reject an assigned job (provider only)
       description: |
         Allows the **primary provider** to walk away from an `accepted` job. The
-        original bid is restored to the open pool (with expiry extended ~1 hour)
-        and the rejecting provider is recorded so they will not be re-matched to
-        the same request.
+        original bid is restored to the open board under its **original `bid_id`**
+        (original deadline kept; extended to at least 1 hour out if it was sooner)
+        and the rejecting provider is added to the bid's cumulative `rejected_by`
+        list, so they will not be re-matched to the same request by `/grab_job`.
+
+        Idempotent: rejecting an already-rejected job returns `200`. A job that
+        either party has already signed cannot be rejected (`409`).
 
         Campaign-originated jobs return units to the campaign instead of restoring
         a bid. Buyers cannot reject via this endpoint (use dispute if needed).
@@ -1230,10 +1234,11 @@ paths:
                   type: string
                   description: Optional free-text reason stored on the job and channel
       responses:
-        '200': { description: Job rejected; bid or campaign units restored as applicable }
+        '200': { description: Job rejected (or already rejected); bid or campaign units restored as applicable. Returns job_id, status and (for bid jobs) the restored bid_id }
         '400': { description: Job not in accepted state }
         '403': { description: Only the primary provider can reject }
         '404': { description: Job not found }
+        '409': { description: Job already signed by a party; cannot be rejected }
 
   /sign_job:
     post:

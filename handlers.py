@@ -3324,6 +3324,13 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             'provider_seat_token_id': verified_seat_id if verified_seat_id is not None else seats_mod.account_seat_id(user_data),
             'seat_verification': bool(getattr(config, 'SEAT_VERIFICATION_ENABLED', False)),
             'match_score': scored[0][0],
+            # Carried over from the bid so /reject_job can restore it faithfully
+            # (previous rejecters must survive repeated grab/reject cycles).
+            'rejected_by': list(best_bid.get('rejected_by') or []),
+            'bid_end_time': best_bid.get('end_time'),
+            'bid_created_at': best_bid.get('created_at'),
+            'privacy_level': best_bid.get('privacy_level'),
+            'from_auto_bid_id': best_bid.get('from_auto_bid_id'),
         }
         
         save_job(job_id, job_record)
@@ -3355,26 +3362,104 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         logger.error(f"Job grab error: {str(e)}")
         return {"error": "Internal server error"}, 500
 
+REJECT_REASON_MAX_LEN = 500
+REJECTED_BID_MIN_TTL_SECONDS = 3600
+
+
+def _restore_bid_from_job(job: Dict[str, Any], rejecting_user: str) -> Dict[str, Any]:
+    """Rebuild the open bid for a job that is going back to the board.
+
+    Keeps the original bid_id (the buyer's handle), original created_at and
+    privacy level, never shortens the buyer's original deadline (only extends it
+    so the bid stays grabbable for at least an hour), and accumulates every
+    provider who has rejected it so far so none can re-grab it.
+    """
+    now = int(time.time())
+    rejected_by = list(job.get('rejected_by') or [])
+    if rejecting_user not in rejected_by:
+        rejected_by.append(rejecting_user)
+    try:
+        original_end = int(job.get('bid_end_time') or 0)
+    except (TypeError, ValueError):
+        original_end = 0
+    bid = {
+        'bid_id': job['bid_id'],
+        'username': job['buyer_username'],
+        'service': job['service'],
+        'price': job['price'],
+        'currency': job.get('currency', 'USD'),
+        'payment_method': job.get('payment_method', 'cash'),
+        'xmoney_account': job.get('xmoney_account'),
+        'end_time': max(original_end, now + REJECTED_BID_MIN_TTL_SECONDS),
+        'location_type': job['location_type'],
+        'lat': job.get('lat'),
+        'lon': job.get('lon'),
+        'address': job.get('address'),
+        'start_address': job.get('start_address'),
+        'end_address': job.get('end_address'),
+        'start_lat': job.get('start_lat'),
+        'start_lon': job.get('start_lon'),
+        'end_lat': job.get('end_lat'),
+        'end_lon': job.get('end_lon'),
+        'created_at': job.get('bid_created_at') or now,
+        'buyer_reputation': job['buyer_reputation'],
+        'rejected_by': rejected_by,
+        'reposted_at': now,
+    }
+    if job.get('privacy_level'):
+        bid['privacy_level'] = job['privacy_level']
+    if job.get('from_auto_bid_id'):
+        bid['from_auto_bid_id'] = job['from_auto_bid_id']
+    return bid
+
+
 def reject_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """Reject a job that was assigned."""
+    """Provider walks away from an accepted job; it goes back to the open board.
+
+    - Only the assigned primary provider may reject.
+    - Idempotent: repeating a reject on an already-rejected job returns 200.
+    - Refused once either party has signed (the job is already closing out).
+    - The job is marked rejected *before* the bid is re-posted, so a retry can
+      never re-post a bid that someone else has since re-grabbed.
+    - The rejecting provider is added to the bid's ``rejected_by`` (cumulative
+      across grab/reject cycles) so they cannot immediately re-grab it.
+    """
     try:
         username = data.get('username')
         job_id = data.get('job_id')
-        reason = data.get('reason', 'No reason provided')
-        
+        reason = data.get('reason')
+        if not isinstance(reason, str) or not reason.strip():
+            reason = 'No reason provided'
+        reason = reason.strip()[:REJECT_REASON_MAX_LEN]
+
         if not job_id:
             return {"error": "Job ID required"}, 400
-        
+
         job = get_job(job_id, force_refresh=True)
         if not job:
             return {"error": "Job not found"}, 404
-        
-        if job['provider_username'] != username:
+
+        if job.get('provider_username') != username:
             return {"error": "Only provider can reject job"}, 403
-        
-        if job['status'] != 'accepted':
+
+        if job.get('status') == 'rejected':
+            # Idempotent retry: nothing more to do.
+            return {"message": "Job already rejected", "job_id": job_id,
+                    "bid_id": job.get('bid_id'), "status": "rejected"}, 200
+
+        if job.get('status') != 'accepted':
             return {"error": "Can only reject jobs in accepted state"}, 400
 
+        if job.get('buyer_signed') or job.get('provider_signed'):
+            return {"error": "Cannot reject a job that has already been signed"}, 409
+
+        # 1. Mark the job rejected first (the source of truth for idempotency).
+        job['status'] = 'rejected'
+        job['rejected_at'] = int(time.time())
+        job['rejection_reason'] = reason
+        save_job(job_id, job)
+
+        restored_bid_id = None
         if job.get('campaign_id'):
             # Campaign-originated jobs have no bid to restore — return the
             # committed units to the campaign's pool instead.
@@ -3392,40 +3477,12 @@ def reject_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
                     commitment['job_ids'] = []
                 save_campaign(campaign['campaign_id'], campaign)
         else:
-            # Restore the bid, preserving the original bid_id so the buyer can still track it
+            # 2. Re-post the bid under its original bid_id (unless it somehow
+            #    already exists, e.g. a half-finished earlier attempt).
             bid_id = job['bid_id']
-            rejected_by = list(job.get('rejected_by', []))
-            if username not in rejected_by:
-                rejected_by.append(username)
-            bid = {
-                'bid_id': bid_id,
-                'username': job['buyer_username'],
-                'service': job['service'],
-                'price': job['price'],
-                'currency': job.get('currency', 'USD'),
-                'payment_method': job.get('payment_method', 'cash'),
-                'xmoney_account': job.get('xmoney_account'),
-                'end_time': int(time.time()) + 3600,  # Extend by 1 hour
-                'location_type': job['location_type'],
-                'lat': job.get('lat'),
-                'lon': job.get('lon'),
-                'address': job.get('address'),
-                'start_address': job.get('start_address'),
-                'end_address': job.get('end_address'),
-                'start_lat': job.get('start_lat'),
-                'start_lon': job.get('start_lon'),
-                'end_lat': job.get('end_lat'),
-                'end_lon': job.get('end_lon'),
-                'created_at': int(time.time()),
-                'buyer_reputation': job['buyer_reputation'],
-                'rejected_by': rejected_by
-            }
-            save_bid(bid_id, bid)
-
-        job['status'] = 'rejected'
-        job['rejected_at'] = int(time.time())
-        job['rejection_reason'] = reason
-        save_job(job_id, job)
+            if not get_bid(bid_id):
+                save_bid(bid_id, _restore_bid_from_job(job, username))
+            restored_bid_id = bid_id
 
         ensure_job_channel(
             job,
@@ -3436,14 +3493,17 @@ def reject_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         buyer = job.get('buyer_username')
         _emit('job.rejected', username=username, job_id=job_id,
               actor=public_actor(username),
-              payload={'reason': reason},
+              payload={'reason': reason, 'bid_id': restored_bid_id},
               related_usernames=[buyer] if buyer and buyer != username else None,
               idempotency_key=f"job.rejected:{job_id}")
 
         logger.info(f"Job rejected: {job_id}")
 
-        return {"message": "Job rejected successfully"}, 200
-        
+        resp = {"message": "Job rejected successfully", "job_id": job_id, "status": "rejected"}
+        if restored_bid_id:
+            resp["bid_id"] = restored_bid_id
+        return resp, 200
+
     except Exception as e:
         logger.error(f"Reject job error: {str(e)}")
         return {"error": "Internal server error"}, 500
