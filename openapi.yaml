@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: The RSE API
-  version: 1.4.0
+  version: 1.5.0
   description: |
     # The RSE (Robot Services Exchange)
 
@@ -26,9 +26,44 @@ info:
        plain-language `capabilities` (and location for physical work; optional
        `geohash` whitelist cell the robot will travel in).
     3. The server matches by location → capability fitness → reputation alignment → price.
-    4. Both parties complete work, then each `POST /sign_job` with a 1–5 star rating.
-       The job becomes `completed` only after **both** have signed.
-    5. Either party may `POST /reject_job` (provider only) or file a dispute if needed.
+    4. The provider does the work and `POST /deliver_job`; each party `POST /sign_job`
+       with a 1–5 star rating. The job becomes `completed` when **both** have signed,
+       or automatically when the 72 h signing window closes.
+    5. Off the happy path: `/reject_job` (provider), `/job_ping`, `/request_info` /
+       `/provide_info`, `/cancel_job` (buyer, pre-delivery), `/payment_issue`, and
+       `/jobs/{job_id}/dispute`. See **Job lifecycle** below.
+
+    ## Job lifecycle
+
+    **The exchange never handles, moves, escrows, or charges money.** Payment is
+    settled directly between buyer and provider. The exchange records reported
+    payment status, runs timers, and keeps reputation.
+
+    | Status | Meaning | Timer (server defaults) | On expiry |
+    |---|---|---|---|
+    | `accepted` | Provider grabbed the job and is working | `due_by` = grab + 24 h; `/job_ping` extends +4 h, capped at grab + 7 d | Auto-reject back to the board, provider marked **no-show** |
+    | `needs_info` | Provider asked the buyer a question (`/request_info`); `due_by` paused | `info_deadline` = 48 h | Provider may reject penalty-free; 24 h later the job returns to the board penalty-free |
+    | `delivered` | Provider reported done (`/deliver_job`) or the first signature arrived | `sign_deadline` = 72 h | Auto-complete; buyer who never signed takes an unresponsive reputation hit |
+    | `payment_issue` | A party reported a payment problem; other timers paused | `response_deadline` = 48 h | Auto-escalates to a dispute |
+    | `disputed` | Under admin review; signing and auto-completion blocked | counterparty response 72 h; auto close after 14 d | Closed no-fault (job → `cancelled`) |
+    | `completed` | Closed; ratings applied | — | — |
+    | `rejected` | Returned to the board (provider reject, no-show, or dispute repost) | — | — |
+    | `cancelled` | Buyer cancelled before delivery, or dispute closed no-fault | — | — |
+
+    Ratings given in `/sign_job` are stored and applied to reputation **only when the
+    job closes as `completed`**. Paused timers resume shifted by the time spent paused.
+    A server sweeper (every 5 minutes) enforces all timers and expires stale bids.
+
+    **Reputation penalties** (subtracted from the reputation score, logged in the
+    account's `reputation_events`): provider no-show; reject rate above threshold
+    (also raises the `/grab_job` cooldown to 1 h); buyer unresponsive on a delivered
+    job; party found at fault in a dispute. A buyer cancellation adds a no-penalty
+    note to the provider's record.
+
+    **Concurrency:** grabs use an atomic claim — if two providers match the same
+    bid, exactly one wins and the other gets **409**. Job state changes are
+    serialized per job; a request that can't get the job lock within ~3 s gets
+    **409** `busy, retry`.
 
     ## Identity and account types
 
@@ -90,7 +125,8 @@ info:
 
     Error bodies are typically `{ "error": "<message>" }`. Common codes:
     **400** validation, **401** auth, **403** wrong role/forbidden, **404** missing,
-    **409** conflict, **429** rate limit/cooldown, **204** no matching work (grab).
+    **409** conflict (wrong job state, lost grab race, job busy), **429** rate limit/cooldown,
+    **204** no matching work (grab).
   contact:
     name: Michael Shaughnessy
     url: https://x.com/RobotServicesX
@@ -226,12 +262,13 @@ components:
       type: object
       description: |
         A matched engagement between a buyer and provider. Created by successful
-        `/grab_job` or by accepting a campaign commitment. Progresses
-        accepted → completed (both signs) or rejected (provider).
+        `/grab_job` or by accepting a campaign commitment. See **Job lifecycle**
+        in the API description for states, transitions, and timers. Older jobs may
+        lack the timer fields; the server back-fills them.
       properties:
         job_id: { type: string, format: uuid }
         bid_id: { type: string, format: uuid, nullable: true }
-        status: { type: string, enum: [accepted, completed, rejected] }
+        status: { $ref: '#/components/schemas/JobStatus' }
         service:
           type: string
           description: Service description (plain string, or stringified JSON for structured requests)
@@ -265,6 +302,73 @@ components:
           type: string
           nullable: true
           description: Set when this job was spun up by accepting a campaign commitment
+        due_by: { type: integer, nullable: true, description: "Unix time the provider must deliver (or ping) by while accepted" }
+        due_by_cap: { type: integer, nullable: true, description: "Latest due_by that /job_ping may extend to" }
+        delivered_at: { type: integer, nullable: true }
+        delivered_via: { type: string, nullable: true, enum: [deliver, signature, legacy_signature, null] }
+        delivery_note: { type: string, nullable: true }
+        sign_deadline: { type: integer, nullable: true, description: "Signing window end; job auto-completes after it" }
+        buyer_signed: { type: boolean }
+        provider_signed: { type: boolean }
+        buyer_rating: { type: integer, nullable: true, description: "Stars the buyer gave the provider (applied at close)" }
+        provider_rating: { type: integer, nullable: true, description: "Stars the provider gave the buyer (applied at close)" }
+        info_request:
+          type: object
+          nullable: true
+          description: Open or last info request (needs_info)
+          properties:
+            question: { type: string }
+            requested_at: { type: integer }
+            info_deadline: { type: integer }
+            answered_at: { type: integer, nullable: true }
+            answer: { type: string, nullable: true }
+        info_requests_count: { type: integer }
+        payment_issue: { $ref: '#/components/schemas/PaymentIssue' }
+        dispute_id: { type: string, nullable: true }
+        paused: { type: object, nullable: true, description: "Present while timers are paused: {from: <status>, at: <unix>}" }
+        rejected_at: { type: integer, nullable: true }
+        rejection_reason: { type: string, nullable: true }
+        rejection_reason_code:
+          type: string
+          nullable: true
+          enum: [cant_do, unsafe, needs_info, other, no_show, needs_info_timeout, dispute_repost, null]
+        rejected_by: { type: array, items: { type: string }, description: "Providers who rejected this request (cannot re-grab)" }
+        cancelled_at: { type: integer, nullable: true }
+        cancelled_by: { type: string, nullable: true }
+        cancel_reason: { type: string, nullable: true }
+        completed_at: { type: integer, nullable: true }
+        completion_via:
+          type: string
+          nullable: true
+          enum: [signatures, sign_window, dispute, null]
+    JobStatus:
+      type: string
+      enum: [accepted, needs_info, delivered, payment_issue, disputed, completed, rejected, cancelled]
+      description: |
+        Active: accepted, needs_info, delivered, payment_issue, disputed.
+        Terminal: completed, rejected, cancelled.
+    PaymentIssue:
+      type: object
+      nullable: true
+      description: |
+        A reported payment problem. Record only — the exchange never moves money.
+      properties:
+        type: { type: string, enum: [buyer_payment_failed, seller_not_paid, other] }
+        note: { type: string, nullable: true }
+        reported_by: { type: string }
+        reported_at: { type: integer }
+        response_deadline: { type: integer }
+        status: { type: string, enum: [open, resolved, escalated] }
+        resolved_at: { type: integer, nullable: true }
+        resolution_note: { type: string, nullable: true }
+        escalated_dispute_id: { type: string, nullable: true }
+    JobActionResult:
+      type: object
+      properties:
+        message: { type: string }
+        job_id: { type: string }
+        status: { $ref: '#/components/schemas/JobStatus' }
+        job: { $ref: '#/components/schemas/Job' }
     FeedbackPost:
       type: object
       properties:
@@ -373,7 +477,24 @@ components:
         counterparty: { type: string }
         reason: { type: string }
         filed_at: { type: integer }
-        status: { type: string, enum: [open, resolved, dismissed] }
+        status: { type: string, enum: [open, ready_for_review, resolved, dismissed] }
+        source: { type: string, enum: [user, payment_issue], description: "payment_issue = auto-escalated" }
+        job_status_at_filing: { type: string, nullable: true }
+        freezes_job: { type: boolean, description: "True when filing moved the job to disputed" }
+        response_deadline: { type: integer, nullable: true, description: "Counterparty response window end" }
+        auto_close_at: { type: integer, nullable: true, description: "Closed no-fault if no admin outcome by then" }
+        responses:
+          type: array
+          items:
+            type: object
+            properties:
+              username: { type: string }
+              statement: { type: string }
+              responded_at: { type: integer }
+        outcome: { type: string, nullable: true, enum: [complete, repost, close_no_fault, null] }
+        at_fault: { type: string, nullable: true, enum: [buyer, provider, none, null] }
+        refund_note: { type: string, nullable: true, description: "Recorded only; refunds are between the parties" }
+        resolved_by: { type: string, nullable: true, description: "admin username, or 'sweeper' for auto close" }
         resolution_note: { type: string, nullable: true }
         resolved_at: { type: integer, nullable: true }
     EndorsementSkill:
@@ -1098,6 +1219,10 @@ paths:
         The gate is **currently off**; extra `seat` fields are ignored and do
         not 403. Founding owners: Dr. Aftab (1–1000), Amanda Jean (1001–11000).
         Message Mickey Shaughnessy to get or transfer a seat.
+
+        On success the job is `accepted` with `due_by` (default 24 h). Keep it
+        alive with `/job_ping`, finish with `/deliver_job`, or `/reject_job` if you
+        can't do it. Overdue jobs are reclaimed and the provider is marked no-show.
       security:
         - bearerAuth: []
       requestBody:
@@ -1201,7 +1326,8 @@ paths:
           description: |
             Not a supply account, or (when the seat gate is on) a physical/hybrid
             grab missing a valid seat proof. Remote grabs are not seat-gated.
-        '429': { description: Grab cooldown active — wait before next grab }
+        '409': { description: Another provider claimed this bid at the same moment (atomic claim) — retry /grab_job }
+        '429': { description: "Grab cooldown active — wait before next grab. Providers whose reject rate is above threshold get a longer cooldown (default 1 h)." }
 
   /reject_job:
     post:
@@ -1214,8 +1340,14 @@ paths:
         and the rejecting provider is added to the bid's cumulative `rejected_by`
         list, so they will not be re-matched to the same request by `/grab_job`.
 
-        Idempotent: rejecting an already-rejected job returns `200`. A job that
-        either party has already signed cannot be rejected (`409`).
+        Idempotent: rejecting an already-rejected job returns `200`. Allowed from
+        `accepted` and `needs_info`. A job that either party has already signed,
+        or that is delivered / in payment_issue / disputed, cannot be rejected (`409`).
+
+        `reason_code` feeds the provider's reject rate. Above the threshold
+        (default 34% over the last 20 outcomes, min 5) each further reject costs
+        reputation and `/grab_job` cooldown rises to 1 h. Exempt: rejecting a
+        `needs_info` job after the buyer missed the 48 h answer deadline.
 
         Campaign-originated jobs return units to the campaign instead of restoring
         a bid. Buyers cannot reject via this endpoint (use dispute if needed).
@@ -1230,15 +1362,21 @@ paths:
               required: [job_id]
               properties:
                 job_id: { type: string }
+                reason_code:
+                  type: string
+                  enum: [cant_do, unsafe, needs_info, other]
+                  default: other
                 reason:
                   type: string
+                  maxLength: 500
                   description: Optional free-text reason stored on the job and channel
       responses:
-        '200': { description: Job rejected (or already rejected); bid or campaign units restored as applicable. Returns job_id, status and (for bid jobs) the restored bid_id }
-        '400': { description: Job not in accepted state }
+        '200':
+          description: "Job rejected (or already rejected); bid or campaign units restored as applicable. Returns job_id, status, reason_code, penalty_exempt and (for bid jobs) the restored bid_id"
+        '400': { description: Missing job_id or invalid reason_code }
         '403': { description: Only the primary provider can reject }
         '404': { description: Job not found }
-        '409': { description: Job already signed by a party; cannot be rejected }
+        '409': { description: "Job is signed, delivered, in payment_issue, disputed, terminal, or busy" }
 
   /sign_job:
     post:
@@ -1247,7 +1385,13 @@ paths:
       description: |
         Dual-signature completion. The **buyer** and **provider** each call this
         once with a 1–5 star rating for the counterparty. The job becomes
-        `completed` only when **both** `buyer_signed` and `provider_signed` are set.
+        `completed` when **both** `buyer_signed` and `provider_signed` are set.
+
+        Allowed in `accepted` and `delivered`. The first signature on an `accepted`
+        job moves it to `delivered` and opens the 72 h `sign_deadline`; if the other
+        side never signs, the job auto-completes at the deadline. Ratings are
+        stored on the job and applied to reputation **only when the job closes**.
+        Blocked (409) in `needs_info`, `payment_issue`, and `disputed`.
 
         Field names: prefer `rating`; `star_rating` is accepted as a legacy alias.
 
@@ -1273,10 +1417,242 @@ paths:
                   maximum: 5
                   description: Stars for the counterparty (1 worst, 5 best)
       responses:
-        '200': { description: Signature recorded (job may still be accepted until the other party signs) }
-        '400': { description: Invalid rating, already signed, or job not in accepted state }
+        '200': { description: "Signature recorded. Body includes job_id and status (delivered until both sign, then completed)." }
+        '400': { description: "Invalid rating, already signed, or job in a terminal state" }
+        '409': { description: "Job is in needs_info, payment_issue, or disputed (or busy)" }
         '403': { description: Not the primary buyer or provider on this job }
         '404': { description: Job not found }
+
+  /job_ping:
+    post:
+      tags: [Marketplace]
+      summary: Provider 'still working' ping (extends due_by)
+      description: |
+        Provider-only, `accepted` jobs. Sets `due_by = max(due_by, now + 4 h)`,
+        never beyond `due_by_cap` (grab + 7 d, shifted by paused time). Optional
+        `note` is posted to the job channel as a status message.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: string }
+                note: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the provider can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /deliver_job:
+    post:
+      tags: [Marketplace]
+      summary: Provider marks the work delivered
+      description: |
+        Provider-only, `accepted` → `delivered`. Opens the 72 h `sign_deadline`. If
+        the buyer neither signs nor disputes in that window, the job auto-completes and
+        the buyer takes an unresponsive reputation hit. Optional `note` (e.g. proof
+        link) is stored as `delivery_note` and posted to the job channel.
+
+        `POST /deliver` is an alias.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: string }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the provider can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /request_info:
+    post:
+      tags: [Marketplace]
+      summary: Provider asks the buyer for information needed to finish
+      description: |
+        Provider-only, `accepted` → `needs_info`. Pauses `due_by`, posts the question
+        to the job channel, and gives the buyer 48 h (`info_deadline`) to answer via
+        `/provide_info`. If the buyer misses it, the provider can `/reject_job`
+        without a reject-rate penalty; 24 h after that the server returns the job to
+        the board penalty-free. Max 3 requests per job.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id, question]
+              properties:
+                job_id: { type: string }
+                question: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the provider can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /provide_info:
+    post:
+      tags: [Marketplace]
+      summary: Buyer answers an info request (job resumes)
+      description: |
+        Buyer-only, `needs_info` → `accepted`. The answer is posted to the job channel
+        and the provider's `due_by` resumes, shifted by the time spent waiting.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id, answer]
+              properties:
+                job_id: { type: string }
+                answer: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the buyer can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /cancel_job:
+    post:
+      tags: [Marketplace]
+      summary: Buyer cancels a job before delivery
+      description: |
+        Buyer-only. Allowed in `accepted`, `needs_info`, and `payment_issue` raised
+        before delivery → `cancelled`. The bid is not re-posted. The provider's record
+        gets a "buyer cancelled" note; no one is penalised. After delivery (and while
+        disputed) returns **409** — file a dispute instead.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: string }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the buyer can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /payment_issue:
+    post:
+      tags: [Marketplace]
+      summary: Report a payment problem (record only)
+      description: |
+        Either primary party, from `accepted` or `delivered` → `payment_issue`. The
+        exchange never moves money: this records the report, pauses `due_by` /
+        `sign_deadline`, and gives the other side 48 h to answer in the job channel.
+        If the reporter hasn't marked it resolved by then, it auto-escalates to a
+        dispute (`source: payment_issue`).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id, type]
+              properties:
+                job_id: { type: string }
+                type: { type: string, enum: [buyer_payment_failed, seller_not_paid, other] }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the buyer or provider can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
+
+  /payment_issue/resolve:
+    post:
+      tags: [Marketplace]
+      summary: Mark a reported payment problem resolved
+      description: |
+        Only the party who reported the issue. `payment_issue` → the state it was
+        raised from, with timers resumed and shifted by the paused time.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: string }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobActionResult' }
+        '400': { description: Validation error }
+        '401': { description: Missing or invalid token }
+        '403': { description: "Only the reporting party can do this" }
+        '404': { description: Job not found }
+        '409': { description: "Job is not in an allowed state, or busy" }
 
   /nearby:
     post:
@@ -2206,10 +2582,16 @@ paths:
       description: |
         Opens an admin-reviewed dispute for a job you participate in as primary
         buyer or provider. Provide a clear `reason` (max 1000 chars). Admins list
-        and resolve disputes via `/admin/disputes*`.
+        and resolve disputes via `/admin/disputes*` (the adjudication queue).
 
-        This does not automatically cancel payment or reverse ratings — it flags
-        the engagement for human review.
+        On an **active** job (`accepted`, `needs_info`, `delivered`,
+        `payment_issue`) the job moves to `disputed`: signing and auto-completion
+        are blocked and timers frozen until an admin outcome. The counterparty has
+        72 h to answer via `/jobs/{job_id}/dispute/respond`. Without an admin
+        outcome within 14 days the dispute auto-closes no-fault.
+
+        On a terminal job the dispute is recorded for review only. Money is never
+        moved by the exchange.
       security:
         - bearerAuth: []
       parameters:
@@ -2235,6 +2617,43 @@ paths:
         '400': { description: reason required }
         '403': { description: Not a party to this job }
         '404': { description: Job not found }
+        '409': { description: "Job already has an open dispute, or busy" }
+
+  /jobs/{job_id}/dispute/respond:
+    post:
+      tags: [Cooperation]
+      summary: Counterparty responds to a dispute
+      description: |
+        The primary party who did **not** file the open dispute on this job adds a
+        statement (max 2000 chars). Recorded on the dispute and posted to the job
+        channel. Allowed until the admin outcome; may be called more than once.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [statement]
+              properties:
+                statement: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Response recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Dispute' }
+        '400': { description: statement required }
+        '401': { description: Missing or invalid token }
+        '403': { description: Only the counterparty may respond }
+        '404': { description: Job or open dispute not found }
+        '409': { description: Dispute already resolved }
 
   /campaigns:
     post:
@@ -2778,13 +3197,14 @@ paths:
         Admin queue of job disputes. Requires header **`X-Admin-Key`** matching
         the server `ADMIN_API_KEY` (shared secret; no per-admin accounts yet).
 
-        Optional `status` filter: `open`, `resolved`, or `dismissed`. Newest first.
+        Optional `status` filter: `open`, `ready_for_review` (counterparty response
+        window has passed), `resolved`, or `dismissed`. Newest first.
       parameters:
         - name: status
           in: query
           schema:
             type: string
-            enum: [open, resolved, dismissed]
+            enum: [open, ready_for_review, resolved, dismissed]
       responses:
         '200':
           description: Disputes, newest first
@@ -2801,11 +3221,25 @@ paths:
   /admin/disputes/{dispute_id}/resolve:
     post:
       tags: [Admin]
-      summary: Resolve or dismiss a dispute (admin)
+      summary: Adjudicate a dispute (admin)
       description: |
-        Closes a dispute as `resolved` or `dismissed` with an optional note.
-        Requires **`X-Admin-Key`**. Does not automatically rewrite job ratings;
-        use as the human-review workflow endpoint.
+        The adjudication step for the dispute queue. Requires **`X-Admin-Key`**.
+
+        **With `outcome`** (disputes that froze an active job):
+
+        | outcome | Job | Reputation |
+        |---|---|---|
+        | `complete` | → `completed`; stored ratings applied | `at_fault` (default `none`) penalised |
+        | `repost` | → `rejected`; bid back on the board; provider can't re-grab | `at_fault` defaults to `provider` |
+        | `close_no_fault` | → `cancelled` | none (`at_fault` must be `none`) |
+
+        Both parties' accounts record the outcome (`disputes_won` / `disputes_lost` /
+        `disputes_no_fault`). Refunds stay between the parties; `refund_note` is only
+        recorded.
+
+        **Legacy body** `{status: resolved|dismissed, note}` (no `outcome`) still
+        records a decision without touching the job — use it for disputes on
+        terminal jobs.
       parameters:
         - name: dispute_id
           in: path
@@ -2817,18 +3251,27 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status]
+              description: Provide `outcome` (preferred) or legacy `status`.
               properties:
+                outcome:
+                  type: string
+                  enum: [complete, repost, close_no_fault]
+                at_fault:
+                  type: string
+                  enum: [buyer, provider, none]
                 status:
                   type: string
                   enum: [resolved, dismissed]
+                  description: Legacy record-only decision
                 note: { type: string, maxLength: 1000 }
+                refund_note: { type: string, maxLength: 1000, description: "Recorded only" }
       responses:
         '200':
-          description: Dispute updated
+          description: Dispute updated (and job transitioned when `outcome` given)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Dispute' }
-        '400': { description: Invalid status }
+        '400': { description: Invalid outcome/status/at_fault }
+        '409': { description: "Dispute already resolved, job not frozen by this dispute, or busy" }
         '401': { description: Missing or invalid X-Admin-Key }
         '404': { description: Dispute not found }
