@@ -49,6 +49,12 @@ python3 scripts/build_demand_catalog.py
 PY=\$(command -v python3)
 CRON_LINE="25 * * * * \$PY ${DEPLOY_PATH}/scripts/build_demand_catalog.py >> /var/log/rse-demand-catalog.log 2>&1"
 (crontab -l 2>/dev/null | grep -v build_demand_catalog.py; echo "\$CRON_LINE") | crontab -
+# Job lifecycle sweeper (timers, no-shows, auto-complete, stale bids) every 5 min.
+SWEEP_PY="${DEPLOY_PATH}/venv/bin/python"
+[ -x "\$SWEEP_PY" ] || SWEEP_PY=\$PY
+SWEEP_LINE="*/5 * * * * \$SWEEP_PY ${DEPLOY_PATH}/scripts/sweep_jobs.py >> /var/log/rse-sweeper.log 2>&1"
+(crontab -l 2>/dev/null | grep -v sweep_jobs.py; echo "\$SWEEP_LINE") | crontab -
+echo "  sweeper cron: \$(crontab -l | grep sweep_jobs.py)"
 if systemctl cat ${SERVICE_NAME} >/dev/null 2>&1; then
   systemctl restart ${SERVICE_NAME}
   sleep 2

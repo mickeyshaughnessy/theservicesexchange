@@ -155,6 +155,13 @@ All new job endpoints get `jobs:write` agent scope entries.
 - Jobs without the new fields keep working: missing `due_by`/`sign_deadline` are
   assigned by the sweeper with a fresh grace period; legacy one-signature jobs move to
   `delivered` with a fresh 72 h window.
+- Decided during implementation: a legacy job reclaimed after its back-filled `due_by`
+  gets **no** no-show penalty (the rule didn't exist when it was grabbed) and is only
+  re-posted if the buyer's original deadline is known and still in the future (legacy
+  jobs don't carry it, so they are closed as `rejected`/`no_show` and the buyer is
+  notified). A legacy half-signed job that auto-completes does not penalise the buyer.
+- First prod sweep (dry-run count on 2026-11-28): 56 expired bids to archive, 28 legacy
+  accepted jobs to back-fill `due_by`, 13 legacy half-signed jobs to move to `delivered`.
 - Legacy dispute bodies and statuses still work.
 
 ## Work order / commits
