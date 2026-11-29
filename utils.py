@@ -7,7 +7,10 @@ All data stored in Digital Ocean Spaces (S3-compatible) for durability and scala
 
 import json
 import time
+import uuid
+import random
 import logging
+import contextlib
 import boto3
 from botocore.exceptions import ClientError
 from typing import Dict, List, Optional, Any, Tuple
@@ -124,6 +127,9 @@ CHAT_CURSORS_PREFIX = f"{S3_PREFIX}/chat_cursors"
 CONTACT_HASHES_PREFIX = f"{S3_PREFIX}/contact_hashes"
 SEATS_PREFIX = f"{S3_PREFIX}/seats"
 SEATS_INDEX_KEY = f"{S3_PREFIX}/seats/_index.json"
+CLAIMS_PREFIX = f"{S3_PREFIX}/claims"
+LOCKS_PREFIX = f"{S3_PREFIX}/locks"
+BIDS_EXPIRED_PREFIX = f"{S3_PREFIX}/bids_expired"
 
 # -----------------------------------------------------------------------------
 # S3 Helper Functions
@@ -197,6 +203,157 @@ def _s3_delete(key: str) -> bool:
     except ClientError as e:
         logger.error(f"S3 DELETE error for {key}: {e}")
         return False
+
+# -----------------------------------------------------------------------------
+# Conditional writes, claims and locks
+# -----------------------------------------------------------------------------
+# DigitalOcean Spaces honours `PUT If-None-Match: *` (create-if-absent; 412 when
+# the key exists) but not `If-Match` compare-and-swap, so every atomic step is
+# built on create-if-absent. Verified against the prod bucket 2026-11-28.
+# boto3 1.34.0 (prod venv) has no IfNoneMatch parameter, so a dedicated client
+# injects the header on every PutObject it sends.
+
+_cond_client = None
+
+
+def _get_cond_client():
+    global _cond_client
+    if _cond_client is None:
+        client = boto3.client(
+            's3',
+            aws_access_key_id=config.DO_SPACES_KEY,
+            aws_secret_access_key=config.DO_SPACES_SECRET,
+            endpoint_url=DO_ENDPOINT,
+            region_name=DO_REGION,
+        )
+
+        def _add_if_none_match(params, **kwargs):
+            params.setdefault('headers', {})['If-None-Match'] = '*'
+
+        client.meta.events.register('before-call.s3.PutObject', _add_if_none_match)
+        _cond_client = client
+    return _cond_client
+
+
+def _is_precondition_conflict(err: ClientError) -> bool:
+    status = (err.response.get('ResponseMetadata') or {}).get('HTTPStatusCode')
+    code = (err.response.get('Error') or {}).get('Code')
+    return status in (409, 412) or code in ('PreconditionFailed', 'ConditionalRequestConflict')
+
+
+def s3_create_if_absent(key: str, data: Dict[str, Any]) -> bool:
+    """Create `key` only if it does not exist. True = created, False = already there.
+
+    Other storage errors raise so callers never mistake an outage for a lost race.
+    """
+    try:
+        _get_cond_client().put_object(
+            Bucket=S3_BUCKET, Key=key, Body=json.dumps(data), ContentType='application/json'
+        )
+        return True
+    except ClientError as e:
+        if _is_precondition_conflict(e):
+            return False
+        raise
+
+
+def s3_get_nocache(key: str) -> Optional[Dict[str, Any]]:
+    """Read straight from storage, bypassing (and not populating) the TTL cache."""
+    try:
+        response = s3_client.get_object(Bucket=S3_BUCKET, Key=key)
+        return json.loads(response['Body'].read().decode('utf-8'))
+    except ClientError as e:
+        if (e.response.get('Error') or {}).get('Code') in ('NoSuchKey', '404'):
+            return None
+        raise
+    except json.JSONDecodeError:
+        return None
+
+
+def s3_delete_nocache(key: str) -> None:
+    try:
+        s3_client.delete_object(Bucket=S3_BUCKET, Key=key)
+    finally:
+        _cache_delete(key)
+
+
+CLAIM_STALE_SECONDS = 120
+
+
+def claim_bid(bid_id: str, claim_gen: int, job_id: str, username: str) -> bool:
+    """Atomically claim one generation of a bid for one grab. Exactly one caller wins.
+
+    A claim older than CLAIM_STALE_SECONDS whose job was never written (the
+    winner crashed between claim and save_job) is broken and retried once.
+    """
+    key = f"{CLAIMS_PREFIX}/bids/{bid_id}/{int(claim_gen or 0)}.json"
+    rec = {'bid_id': bid_id, 'claim_gen': int(claim_gen or 0), 'job_id': job_id,
+           'username': username, 'claimed_at': int(time.time())}
+    if s3_create_if_absent(key, rec):
+        return True
+    existing = s3_get_nocache(key)
+    if existing and time.time() - float(existing.get('claimed_at') or 0) > CLAIM_STALE_SECONDS:
+        if s3_get_nocache(f"{JOBS_PREFIX}/{existing.get('job_id')}.json") is None:
+            logger.warning(f"Breaking stale bid claim {key}")
+            s3_delete_nocache(key)
+            return s3_create_if_absent(key, rec)
+    return False
+
+
+class LockBusy(Exception):
+    """Raised when an object lock could not be acquired in time."""
+
+
+LOCK_TTL_SECONDS = 30
+LOCK_WAIT_SECONDS = 3.0
+
+
+@contextlib.contextmanager
+def object_lock(name: str, ttl: float = LOCK_TTL_SECONDS, wait: float = LOCK_WAIT_SECONDS):
+    """Short exclusive lock on a named resource, built on create-if-absent.
+
+    Expired locks (holder crashed) are broken. Known limit: two callers breaking
+    the same expired lock at the same instant can both proceed; the window is a
+    few milliseconds once every TTL and only after a crash.
+    """
+    key = f"{LOCKS_PREFIX}/{name}.json"
+    token = uuid.uuid4().hex
+    deadline = time.time() + wait
+    while True:
+        now = time.time()
+        if s3_create_if_absent(key, {'token': token, 'acquired_at': now, 'expires_at': now + ttl}):
+            break
+        current = s3_get_nocache(key)
+        if current is not None and float(current.get('expires_at') or 0) < time.time():
+            logger.warning(f"Breaking expired lock {key}")
+            s3_delete_nocache(key)
+            continue
+        if time.time() > deadline:
+            raise LockBusy(name)
+        time.sleep(0.08 + random.random() * 0.12)
+    try:
+        yield token
+    finally:
+        try:
+            current = s3_get_nocache(key)
+            if current and current.get('token') == token:
+                s3_delete_nocache(key)
+        except Exception as e:  # never mask the caller's result
+            logger.error(f"Lock release failed for {key}: {e}")
+
+
+def job_lock(job_id: str):
+    """Serialize every state transition of one job (all workers, sweeper, admin)."""
+    return object_lock(f"jobs/{job_id}")
+
+
+def archive_expired_bid(bid: Dict[str, Any]) -> None:
+    """Move an expired open bid off the board into bids_expired/ (kept for history)."""
+    bid_id = bid['bid_id']
+    record = dict(bid, expired_at=int(time.time()))
+    _s3_put(f"{BIDS_EXPIRED_PREFIX}/{bid_id}.json", record)
+    delete_bid(bid_id)
+
 
 def _s3_list(prefix: str) -> List[str]:
     """List all objects with a given prefix."""
