@@ -86,8 +86,16 @@ python int_tests.py
 | POST | /submit_bid | ✓ | Legacy one-shot bid (no recurring) |
 | GET/POST | /auto_bids | ✓ | List / manage recurring templates; process due posts |
 | POST | /grab_job | ✓ + seat | Claim a matching job |
-| POST | /sign_job | ✓ | Complete and rate a job |
-| POST | /reject_job | ✓ | Reject an assigned job |
+| POST | /sign_job | ✓ | Sign and rate a job (ratings apply when it closes) |
+| POST | /reject_job | ✓ | Provider gives a job back to the board (`reason_code`) |
+| POST | /job_ping | ✓ | Provider "still working" — extends `due_by` |
+| POST | /deliver_job | ✓ | Provider marks work delivered (72 h signing window); alias `/deliver` |
+| POST | /request_info | ✓ | Provider asks the buyer a question (job → `needs_info`) |
+| POST | /provide_info | ✓ | Buyer answers; job resumes |
+| POST | /cancel_job | ✓ | Buyer cancels before delivery |
+| POST | /payment_issue | ✓ | Report a payment problem (record only; no money moves) |
+| POST | /payment_issue/resolve | ✓ | Reporter marks it resolved |
+| POST | /jobs/{id}/dispute/respond | ✓ | Counterparty answers a dispute |
 | GET | /nearby | — | Services near a location |
 | GET | /exchange_data | — | Active bids + market stats |
 | GET | /stats | — | Platform statistics |

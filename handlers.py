@@ -47,6 +47,7 @@ from utils import (
     list_channel_messages, find_channel_message_by_client_id,
     get_chat_cursors, save_chat_cursors,
     _user_on_job_party,
+    claim_bid, job_lock, object_lock, LockBusy, archive_expired_bid,
 )
 
 # Configure logging
@@ -124,6 +125,14 @@ AGENT_ROUTE_SCOPES = {
     'POST /grab_job': {'jobs:grab'},
     'POST /reject_job': {'jobs:write'},
     'POST /sign_job': {'jobs:write'},
+    'POST /job_ping': {'jobs:write'},
+    'POST /deliver_job': {'jobs:write'},
+    'POST /deliver': {'jobs:write'},
+    'POST /request_info': {'jobs:write'},
+    'POST /provide_info': {'jobs:write'},
+    'POST /cancel_job': {'jobs:write'},
+    'POST /payment_issue': {'jobs:write'},
+    'POST /payment_issue/resolve': {'jobs:write'},
     'POST /chat': {'chat:write'},
     'POST /chat/reply': {'chat:write'},
     'POST /chat/read': {'chat:read', 'chat:write', 'history:read'},
@@ -825,12 +834,19 @@ def calculate_reputation_score(user_data: Dict[str, Any]) -> float:
     stars = user_data.get('stars', 0)
     total_ratings = user_data.get('total_ratings', 0)
     
+    try:
+        penalty = max(0.0, float(user_data.get('reputation_penalty') or 0))
+    except (TypeError, ValueError):
+        penalty = 0.0
+
     if total_ratings == 0:
-        return 2.5
+        return max(0.0, 2.5 - penalty)
     
     avg_rating = stars / total_ratings
     confidence_factor = min(total_ratings / 10, 1.0)
-    return (avg_rating * confidence_factor) + (2.5 * (1 - confidence_factor))
+    score = (avg_rating * confidence_factor) + (2.5 * (1 - confidence_factor))
+    # Lifecycle penalties (no-shows, reject rate, unresponsive buyer, dispute fault)
+    return max(0.0, score - penalty)
 
 # -----------------------------------------------------------------------------
 # Business Logic Handlers
@@ -2810,6 +2826,20 @@ def _job_info_for_user(job: Dict[str, Any], username: str) -> Dict[str, Any]:
         'supply_party': job.get('party') or job.get('supply_party') or [],
         'demand_party': job.get('demand_party') or [],
         'campaign_id': job.get('campaign_id'),
+        # Lifecycle (absent on older jobs)
+        'due_by': job.get('due_by'),
+        'due_by_cap': job.get('due_by_cap'),
+        'delivered_at': job.get('delivered_at'),
+        'sign_deadline': job.get('sign_deadline'),
+        'buyer_signed': bool(job.get('buyer_signed')),
+        'provider_signed': bool(job.get('provider_signed')),
+        'info_request': job.get('info_request'),
+        'payment_issue': job.get('payment_issue'),
+        'dispute_id': job.get('dispute_id'),
+        'paused': job.get('paused'),
+        'rejection_reason_code': job.get('rejection_reason_code'),
+        'cancelled_at': job.get('cancelled_at'),
+        'completion_via': job.get('completion_via'),
     }
     if username == job.get('buyer_username'):
         job_info['role'] = 'buyer'
@@ -2856,6 +2886,7 @@ def get_my_jobs(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         completed_jobs = []
         active_jobs = []
         rejected_jobs = []
+        cancelled_jobs = []
 
         for job in user_jobs:
             job_info = _job_info_for_user(job, username)
@@ -2865,13 +2896,17 @@ def get_my_jobs(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             elif job['status'] == 'rejected':
                 job_info['rejected_at'] = job.get('rejected_at')
                 rejected_jobs.append(job_info)
-            elif job['status'] == 'accepted':
+            elif job['status'] == 'cancelled':
+                job_info['cancelled_at'] = job.get('cancelled_at')
+                cancelled_jobs.append(job_info)
+            elif job['status'] in ACTIVE_JOB_STATES:
                 active_jobs.append(job_info)
         
         # Sort by time (newest first)
         completed_jobs.sort(key=lambda x: x.get('completed_at', 0), reverse=True)
         active_jobs.sort(key=lambda x: x['accepted_at'], reverse=True)
         rejected_jobs.sort(key=lambda x: x.get('rejected_at', 0), reverse=True)
+        cancelled_jobs.sort(key=lambda x: x.get('cancelled_at') or 0, reverse=True)
 
         # Jobs where this user was invited as party member (supply or demand)
         # but is not primary buyer/provider.
@@ -2904,12 +2939,13 @@ def get_my_jobs(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
                 'invite_status': member['status'],
                 'job_status': job.get('status'),
             })
-        party_invites.sort(key=lambda x: x['job_status'] != 'accepted')
+        party_invites.sort(key=lambda x: x['job_status'] not in ACTIVE_JOB_STATES)
 
         return {
             "completed_jobs": completed_jobs[:10],  # Limit to last 10
             "active_jobs": active_jobs,
             "rejected_jobs": rejected_jobs[:10],
+            "cancelled_jobs": cancelled_jobs[:10],
             "party_invites": party_invites,
         }, 200
 
@@ -3067,7 +3103,7 @@ def cancel_bid(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             # Check if the bid was already accepted (turned into an active job)
             active_job = next(
                 (j for j in get_user_jobs(username)
-                 if j.get('bid_id') == bid_id and j.get('status') == 'accepted'),
+                 if j.get('bid_id') == bid_id and j.get('status') in ACTIVE_JOB_STATES),
                 None
             )
             if active_job:
@@ -3110,7 +3146,7 @@ def update_bid(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         # If already a job, cannot edit
         active_job = next(
             (j for j in get_user_jobs(username)
-             if j.get('bid_id') == bid_id and j.get('status') == 'accepted'),
+             if j.get('bid_id') == bid_id and j.get('status') in ACTIVE_JOB_STATES),
             None
         )
         if active_job:
@@ -3191,6 +3227,9 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             return {"error": "User not found"}, 404
 
         _GRAB_COOLDOWN = int(getattr(config, 'GRAB_JOB_COOLDOWN_SECONDS', 900) or 900)
+        if reject_rate_over_threshold(user_data):
+            # High reject / no-show rate: longer cooldown between grabs.
+            _GRAB_COOLDOWN = max(_GRAB_COOLDOWN, int(_lc('HIGH_REJECT_GRAB_COOLDOWN_SECONDS')))
         last_grab = user_data.get('last_grab_at', 0)
         remaining = _GRAB_COOLDOWN - (time.time() - last_grab)
 
@@ -3292,6 +3331,11 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             return {"error": f"Rate limit: wait {int(remaining)}s before next /grab_job"}, 429
         
         job_id = str(uuid.uuid4())
+        claim_gen = int(best_bid.get('claim_gen') or 0)
+        # Atomic claim: exactly one provider wins this generation of the bid.
+        if not claim_bid(best_bid['bid_id'], claim_gen, job_id, username):
+            return {"error": "Another provider just claimed this job — retry /grab_job",
+                    "bid_id": best_bid['bid_id']}, 409
         job_record = {
             'job_id': job_id,
             'bid_id': best_bid['bid_id'],
@@ -3331,7 +3375,9 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
             'bid_created_at': best_bid.get('created_at'),
             'privacy_level': best_bid.get('privacy_level'),
             'from_auto_bid_id': best_bid.get('from_auto_bid_id'),
+            'claim_gen': claim_gen,
         }
+        _init_job_timers(job_record)
         
         save_job(job_id, job_record)
         delete_bid(best_bid['bid_id'])
@@ -3362,21 +3408,168 @@ def grab_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         logger.error(f"Job grab error: {str(e)}")
         return {"error": "Internal server error"}, 500
 
+# -----------------------------------------------------------------------------
+# Job lifecycle (see docs/job_lifecycle_plan.md and the openapi "Job lifecycle")
+# -----------------------------------------------------------------------------
+# HARD RULE: the exchange never handles, moves, escrows, or charges money.
+# Everything below only records reported status, runs timers, and keeps
+# reputation. Do not call _optional_charge_for_bid from here.
+
+_LIFECYCLE_DEFAULTS: Dict[str, Union[int, float]] = {
+    'JOB_DUE_DEFAULT_SECONDS': 24 * 3600,
+    'JOB_PING_EXTEND_SECONDS': 4 * 3600,
+    'JOB_DUE_MAX_SECONDS': 7 * 86400,
+    'SIGN_WINDOW_SECONDS': 72 * 3600,
+    'INFO_RESPONSE_SECONDS': 48 * 3600,
+    'NEEDS_INFO_SELLER_GRACE_SECONDS': 24 * 3600,
+    'MAX_INFO_REQUESTS': 3,
+    'PAYMENT_ISSUE_RESPONSE_SECONDS': 48 * 3600,
+    'DISPUTE_RESPONSE_SECONDS': 72 * 3600,
+    'DISPUTE_AUTO_CLOSE_SECONDS': 14 * 86400,
+    'REJECT_RATE_WINDOW': 20,
+    'REJECT_RATE_MIN_SAMPLE': 5,
+    'REJECT_RATE_THRESHOLD': 0.34,
+    'HIGH_REJECT_GRAB_COOLDOWN_SECONDS': 3600,
+    'REJECT_RATE_PENALTY': 0.1,
+    'NO_SHOW_PENALTY': 0.5,
+    'BUYER_UNRESPONSIVE_PENALTY': 0.25,
+    'DISPUTE_FAULT_PENALTY': 0.5,
+    'REPUTATION_PENALTY_MAX': 2.5,
+}
+
+
+def _lc(name: str):
+    """Lifecycle setting: config.<name> if set, else the default."""
+    default = _LIFECYCLE_DEFAULTS[name]
+    value = getattr(config, name, None)
+    if value is None:
+        return default
+    try:
+        return type(default)(value)
+    except (TypeError, ValueError):
+        return default
+
+
+ACTIVE_JOB_STATES = ('accepted', 'needs_info', 'delivered', 'payment_issue', 'disputed')
+TERMINAL_JOB_STATES = ('completed', 'rejected', 'cancelled')
+REJECT_REASON_CODES = ('cant_do', 'unsafe', 'needs_info', 'other')
+PAYMENT_ISSUE_TYPES = ('buyer_payment_failed', 'seller_not_paid', 'other')
+DISPUTE_OUTCOMES = ('complete', 'repost', 'close_no_fault')
+DISPUTE_FAULT_PARTIES = ('buyer', 'provider', 'none')
 REJECT_REASON_MAX_LEN = 500
 REJECTED_BID_MIN_TTL_SECONDS = 3600
+_TIMER_FIELDS = ('due_by', 'due_by_cap', 'sign_deadline')
 
 
-def _restore_bid_from_job(job: Dict[str, Any], rejecting_user: str) -> Dict[str, Any]:
+def _text(value: Any, limit: int) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ''
+
+
+def _init_job_timers(job: Dict[str, Any], now: Optional[int] = None) -> None:
+    """Timers + deferred-rating flags for a freshly created job."""
+    now = int(now or time.time())
+    job['due_by'] = now + _lc('JOB_DUE_DEFAULT_SECONDS')
+    job['due_by_cap'] = now + _lc('JOB_DUE_MAX_SECONDS')
+    job['ratings_deferred'] = True
+    job['ratings_applied'] = {'buyer': False, 'provider': False}
+
+
+def _ensure_ratings_flags(job: Dict[str, Any]) -> None:
+    """Legacy jobs: a signature recorded by the old code already applied its rating."""
+    if 'ratings_applied' not in job:
+        legacy = not job.get('ratings_deferred')
+        job['ratings_applied'] = {
+            'buyer': bool(legacy and job.get('buyer_signed')),
+            'provider': bool(legacy and job.get('provider_signed')),
+        }
+
+
+def _pause_job(job: Dict[str, Any], now: int) -> None:
+    if not job.get('paused'):
+        job['paused'] = {'from': job.get('status'), 'at': now}
+
+
+def _resume_job(job: Dict[str, Any], now: int) -> str:
+    """Leave a paused state; shift every timer by the time spent paused."""
+    paused = job.pop('paused', None) or {'from': 'accepted', 'at': now}
+    delta = max(0, now - int(paused.get('at') or now))
+    for field in _TIMER_FIELDS:
+        if job.get(field):
+            job[field] = int(job[field]) + delta
+    job['status'] = paused.get('from') or 'accepted'
+    return job['status']
+
+
+def _mutate_account(username: Optional[str], fn) -> Optional[Dict[str, Any]]:
+    if not username:
+        return None
+    acct = get_account(username, force_refresh=True)
+    if not acct:
+        return None
+    fn(acct)
+    save_account(username, acct)
+    return acct
+
+
+def _add_reputation_event(acct: Dict[str, Any], kind: str, job_id: Optional[str],
+                          penalty: float = 0.0, note: Optional[str] = None) -> None:
+    if penalty:
+        cap = float(_lc('REPUTATION_PENALTY_MAX'))
+        acct['reputation_penalty'] = round(min(cap, float(acct.get('reputation_penalty') or 0) + penalty), 4)
+    events = list(acct.get('reputation_events') or [])
+    events.append({'type': kind, 'job_id': job_id, 'penalty': penalty,
+                   'note': note, 'at': int(time.time())})
+    acct['reputation_events'] = events[-50:]
+
+
+def _record_job_outcome(acct: Dict[str, Any], outcome: str, job_id: Optional[str]) -> None:
+    window = int(_lc('REJECT_RATE_WINDOW'))
+    outcomes = list(acct.get('job_outcomes') or [])
+    outcomes.append({'o': outcome, 'job_id': job_id, 't': int(time.time())})
+    acct['job_outcomes'] = outcomes[-window:]
+
+
+def reject_rate(acct: Optional[Dict[str, Any]]) -> Tuple[float, int]:
+    """(rate, sample) over the provider's recent outcomes; exempt ones are ignored."""
+    counted = [o for o in (acct or {}).get('job_outcomes') or []
+               if o.get('o') in ('complete', 'reject', 'no_show')]
+    if not counted:
+        return 0.0, 0
+    bad = sum(1 for o in counted if o['o'] in ('reject', 'no_show'))
+    return bad / len(counted), len(counted)
+
+
+def reject_rate_over_threshold(acct: Optional[Dict[str, Any]]) -> bool:
+    rate, sample = reject_rate(acct)
+    return sample >= int(_lc('REJECT_RATE_MIN_SAMPLE')) and rate > float(_lc('REJECT_RATE_THRESHOLD'))
+
+
+def _notify_job(job: Dict[str, Any], event: str, body: str,
+                payload: Optional[Dict[str, Any]] = None, actor: Optional[str] = None) -> None:
+    """Job chat system message + activity event (the existing notification paths)."""
+    try:
+        ensure_job_channel(job, system_event=event, system_body=body, system_payload=payload or {})
+    except Exception as e:
+        logger.warning(f"notify channel failed {event} {job.get('job_id')}: {e}")
+    related = [u for u in _channel_members_from_job(job) if u and u != actor]
+    _emit(event, username=actor, job_id=job.get('job_id'),
+          actor=public_actor(actor) if actor else None,
+          payload=dict(payload or {}, status=job.get('status')),
+          related_usernames=related or None,
+          idempotency_key=f"{event}:{job.get('job_id')}:{int(time.time())}")
+
+
+def _restore_bid_from_job(job: Dict[str, Any], rejecting_user: Optional[str]) -> Dict[str, Any]:
     """Rebuild the open bid for a job that is going back to the board.
 
-    Keeps the original bid_id (the buyer's handle), original created_at and
-    privacy level, never shortens the buyer's original deadline (only extends it
-    so the bid stays grabbable for at least an hour), and accumulates every
-    provider who has rejected it so far so none can re-grab it.
+    Keeps the original bid_id, created_at and privacy level, never shortens the
+    buyer's original deadline (only extends it to >= 1 h out), accumulates every
+    provider who gave the job back, and bumps claim_gen so the re-posted bid
+    can be claimed again atomically.
     """
     now = int(time.time())
     rejected_by = list(job.get('rejected_by') or [])
-    if rejecting_user not in rejected_by:
+    if rejecting_user and rejecting_user not in rejected_by:
         rejected_by.append(rejecting_user)
     try:
         original_end = int(job.get('bid_end_time') or 0)
@@ -3405,6 +3598,7 @@ def _restore_bid_from_job(job: Dict[str, Any], rejecting_user: str) -> Dict[str,
         'buyer_reputation': job['buyer_reputation'],
         'rejected_by': rejected_by,
         'reposted_at': now,
+        'claim_gen': int(job.get('claim_gen') or 0) + 1,
     }
     if job.get('privacy_level'):
         bid['privacy_level'] = job['privacy_level']
@@ -3413,202 +3607,423 @@ def _restore_bid_from_job(job: Dict[str, Any], rejecting_user: str) -> Dict[str,
     return bid
 
 
-def reject_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """Provider walks away from an accepted job; it goes back to the open board.
+def _return_job_to_board(job: Dict[str, Any], rejecting_user: Optional[str],
+                         reason_code: str, reason: str, now: int,
+                         repost: bool = True) -> Optional[str]:
+    """Mark the job rejected (saved first), then put the work back on the board.
 
-    - Only the assigned primary provider may reject.
-    - Idempotent: repeating a reject on an already-rejected job returns 200.
-    - Refused once either party has signed (the job is already closing out).
-    - The job is marked rejected *before* the bid is re-posted, so a retry can
-      never re-post a bid that someone else has since re-grabbed.
-    - The rejecting provider is added to the bid's ``rejected_by`` (cumulative
-      across grab/reject cycles) so they cannot immediately re-grab it.
+    Caller holds the job lock. Returns the restored bid_id (None for campaigns
+    or when repost=False).
     """
+    job['status'] = 'rejected'
+    job['rejected_at'] = now
+    job['rejection_reason'] = reason
+    job['rejection_reason_code'] = reason_code
+    job.pop('paused', None)
+    if rejecting_user:
+        rb = list(job.get('rejected_by') or [])
+        if rejecting_user not in rb:
+            rb.append(rejecting_user)
+        job['rejected_by'] = rb
+    save_job(job['job_id'], job)
+    if not repost:
+        return None
+
+    if job.get('campaign_id'):
+        campaign = get_campaign(job['campaign_id'])
+        if campaign:
+            campaign['units_remaining'] = campaign.get('units_remaining', 0) + job.get('campaign_units', 1)
+            if campaign['status'] == 'fulfilled' and campaign['end_time'] > time.time():
+                campaign['status'] = 'open'
+            commitment = next(
+                (c for c in campaign.get('commitments', [])
+                 if c.get('commitment_id') == job.get('campaign_commitment_id')),
+                None
+            )
+            if commitment:
+                commitment['status'] = 'rejected'
+                commitment['job_ids'] = []
+            save_campaign(campaign['campaign_id'], campaign)
+        return None
+
+    bid_id = job.get('bid_id')
+    if bid_id and not get_bid(bid_id):
+        save_bid(bid_id, _restore_bid_from_job(job, rejecting_user))
+    return bid_id
+
+
+def _complete_job(job: Dict[str, Any], via: str, now: int) -> None:
+    """Close a job as completed and apply stored ratings exactly once. Caller holds the lock."""
+    _ensure_ratings_flags(job)
+    buyer, provider = job.get('buyer_username'), job.get('provider_username')
+    applied = job['ratings_applied']
+    buyer_rating = job.get('buyer_rating') if job.get('buyer_signed') else None
+    provider_rating = job.get('provider_rating') if job.get('provider_signed') else None
+
+    def _provider_update(acct):
+        if buyer_rating and not applied.get('buyer'):
+            acct['stars'] = acct.get('stars', 0) + buyer_rating
+            acct['total_ratings'] = acct.get('total_ratings', 0) + 1
+        acct['completed_jobs'] = acct.get('completed_jobs', 0) + 1
+        _record_job_outcome(acct, 'complete', job.get('job_id'))
+
+    def _buyer_update(acct):
+        if provider_rating and not applied.get('provider'):
+            acct['stars'] = acct.get('stars', 0) + provider_rating
+            acct['total_ratings'] = acct.get('total_ratings', 0) + 1
+        acct['completed_jobs'] = acct.get('completed_jobs', 0) + 1
+
+    _mutate_account(provider, _provider_update)
+    if buyer != provider:
+        _mutate_account(buyer, _buyer_update)
+    if buyer_rating:
+        applied['buyer'] = True
+    if provider_rating:
+        applied['provider'] = True
+
+    # Accepted supply-party members get the buyer's rating for the provider.
+    if buyer_rating:
+        for member in job.get('party', []) or []:
+            if member.get('status') != 'accepted':
+                continue
+
+            def _member_update(acct, r=buyer_rating):
+                acct['stars'] = acct.get('stars', 0) + r
+                acct['total_ratings'] = acct.get('total_ratings', 0) + 1
+                acct['completed_jobs'] = acct.get('completed_jobs', 0) + 1
+            _mutate_account(member.get('member_username'), _member_update)
+
+    job.pop('paused', None)
+    job['status'] = 'completed'
+    job['completed_at'] = now
+    job['completion_via'] = via
+    save_job(job['job_id'], job)
+
+
+def _job_action(data: Dict[str, Any], fn) -> Tuple[Dict[str, Any], int]:
+    """Run fn(job, username, now) under the job lock with a fresh read."""
+    job_id = data.get('job_id')
+    if not job_id:
+        return {"error": "Job ID required"}, 400
     try:
-        username = data.get('username')
-        job_id = data.get('job_id')
-        reason = data.get('reason')
-        if not isinstance(reason, str) or not reason.strip():
-            reason = 'No reason provided'
-        reason = reason.strip()[:REJECT_REASON_MAX_LEN]
+        with job_lock(str(job_id)):
+            job = get_job(job_id, force_refresh=True)
+            if not job:
+                return {"error": "Job not found"}, 404
+            return fn(job, data.get('username'), int(time.time()))
+    except LockBusy:
+        return {"error": "Job is busy, retry"}, 409
+    except Exception as e:
+        logger.error(f"Job action error on {job_id}: {e}")
+        return {"error": "Internal server error"}, 500
 
-        if not job_id:
-            return {"error": "Job ID required"}, 400
 
-        job = get_job(job_id, force_refresh=True)
-        if not job:
-            return {"error": "Job not found"}, 404
+def _job_result(job: Dict[str, Any], message: str, **extra) -> Tuple[Dict[str, Any], int]:
+    out = {"message": message, "job_id": job.get('job_id'), "status": job.get('status')}
+    out.update({k: v for k, v in extra.items() if v is not None})
+    return out, 200
 
+
+def _state_error(job: Dict[str, Any], action: str) -> Tuple[Dict[str, Any], int]:
+    return {"error": f"Cannot {action} a job with status '{job.get('status')}'",
+            "status": job.get('status')}, 409
+
+
+def reject_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Provider gives an accepted / needs_info job back; it returns to the board.
+
+    reason_code (cant_do|unsafe|needs_info|other) feeds the provider's reject
+    rate; above the threshold each further reject costs reputation and raises
+    the grab cooldown. Rejecting a needs_info job after the buyer missed the
+    answer deadline is exempt. Idempotent on already-rejected jobs.
+    """
+    reason_code = data.get('reason_code') or 'other'
+    if reason_code not in REJECT_REASON_CODES:
+        return {"error": f"reason_code must be one of {list(REJECT_REASON_CODES)}"}, 400
+    reason = _text(data.get('reason'), REJECT_REASON_MAX_LEN) or 'No reason provided'
+
+    def _do(job, username, now):
         if job.get('provider_username') != username:
             return {"error": "Only provider can reject job"}, 403
-
         if job.get('status') == 'rejected':
-            # Idempotent retry: nothing more to do.
-            return {"message": "Job already rejected", "job_id": job_id,
+            return {"message": "Job already rejected", "job_id": job['job_id'],
                     "bid_id": job.get('bid_id'), "status": "rejected"}, 200
-
-        if job.get('status') != 'accepted':
-            return {"error": "Can only reject jobs in accepted state"}, 400
-
+        if job.get('status') not in ('accepted', 'needs_info'):
+            return _state_error(job, 'reject')
         if job.get('buyer_signed') or job.get('provider_signed'):
             return {"error": "Cannot reject a job that has already been signed"}, 409
 
-        # 1. Mark the job rejected first (the source of truth for idempotency).
-        job['status'] = 'rejected'
-        job['rejected_at'] = int(time.time())
-        job['rejection_reason'] = reason
-        save_job(job_id, job)
+        info = job.get('info_request') or {}
+        exempt = (job.get('status') == 'needs_info' and not info.get('answered_at')
+                  and now > int(info.get('info_deadline') or 0))
+        restored = _return_job_to_board(job, username, reason_code, reason, now)
 
-        restored_bid_id = None
-        if job.get('campaign_id'):
-            # Campaign-originated jobs have no bid to restore — return the
-            # committed units to the campaign's pool instead.
-            campaign = get_campaign(job['campaign_id'])
-            if campaign:
-                campaign['units_remaining'] = campaign.get('units_remaining', 0) + job.get('campaign_units', 1)
-                if campaign['status'] == 'fulfilled' and campaign['end_time'] > time.time():
-                    campaign['status'] = 'open'
-                commitment = next(
-                    (c for c in campaign.get('commitments', []) if c.get('commitment_id') == job.get('campaign_commitment_id')),
-                    None
-                )
-                if commitment:
-                    commitment['status'] = 'rejected'
-                    commitment['job_ids'] = []
-                save_campaign(campaign['campaign_id'], campaign)
-        else:
-            # 2. Re-post the bid under its original bid_id (unless it somehow
-            #    already exists, e.g. a half-finished earlier attempt).
-            bid_id = job['bid_id']
-            if not get_bid(bid_id):
-                save_bid(bid_id, _restore_bid_from_job(job, username))
-            restored_bid_id = bid_id
+        penalised = {'value': False}
 
-        ensure_job_channel(
-            job,
-            system_event='job.rejected',
-            system_body=f"Job rejected by provider: {reason}",
-            system_payload={'reason': reason},
-        )
-        buyer = job.get('buyer_username')
-        _emit('job.rejected', username=username, job_id=job_id,
-              actor=public_actor(username),
-              payload={'reason': reason, 'bid_id': restored_bid_id},
-              related_usernames=[buyer] if buyer and buyer != username else None,
-              idempotency_key=f"job.rejected:{job_id}")
+        def _acct(acct):
+            _record_job_outcome(acct, 'reject_exempt' if exempt else 'reject', job['job_id'])
+            if not exempt and reject_rate_over_threshold(acct):
+                penalised['value'] = True
+                _add_reputation_event(acct, 'reject_rate', job['job_id'],
+                                      float(_lc('REJECT_RATE_PENALTY')), reason_code)
+        acct = _mutate_account(username, _acct)
+        rate, sample = reject_rate(acct)
 
-        logger.info(f"Job rejected: {job_id}")
+        _notify_job(job, 'job.rejected', f"Job rejected by provider ({reason_code}): {reason}",
+                    {'reason': reason, 'reason_code': reason_code, 'bid_id': restored,
+                     'penalty_exempt': exempt}, actor=username)
+        logger.info(f"Job rejected: {job['job_id']} ({reason_code}, exempt={exempt})")
+        return _job_result(job, "Job rejected successfully", bid_id=restored,
+                           reason_code=reason_code, penalty_exempt=exempt,
+                           reputation_penalised=penalised['value'],
+                           reject_rate=round(rate, 3), reject_rate_sample=sample)
 
-        resp = {"message": "Job rejected successfully", "job_id": job_id, "status": "rejected"}
-        if restored_bid_id:
-            resp["bid_id"] = restored_bid_id
-        return resp, 200
+    return _job_action(data, _do)
 
-    except Exception as e:
-        logger.error(f"Reject job error: {str(e)}")
-        return {"error": "Internal server error"}, 500
+
+def job_ping(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Provider 'still working' ping: push due_by out, never past due_by_cap."""
+    note = _text(data.get('note'), 500)
+
+    def _do(job, username, now):
+        if job.get('provider_username') != username:
+            return {"error": "Only the provider can ping this job"}, 403
+        if job.get('status') != 'accepted':
+            return _state_error(job, 'ping')
+        if not job.get('due_by'):
+            job['due_by'] = now + _lc('JOB_DUE_DEFAULT_SECONDS')
+            job['due_by_cap'] = now + _lc('JOB_DUE_MAX_SECONDS')
+        cap = int(job.get('due_by_cap') or (now + _lc('JOB_DUE_MAX_SECONDS')))
+        job['due_by'] = min(max(int(job['due_by']), now + _lc('JOB_PING_EXTEND_SECONDS')), cap)
+        job['last_ping_at'] = now
+        save_job(job['job_id'], job)
+        if note:
+            _notify_job(job, 'job.ping', f"Provider still working: {note}", {'due_by': job['due_by']}, actor=username)
+        return _job_result(job, "due_by extended" if job['due_by'] < cap else "due_by at cap",
+                           due_by=job['due_by'], due_by_cap=cap, at_cap=job['due_by'] >= cap)
+
+    return _job_action(data, _do)
+
+
+def request_info(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Provider asks the buyer a question: accepted -> needs_info, due_by paused."""
+    question = _text(data.get('question'), 1000)
+    if not question:
+        return {"error": "question required"}, 400
+
+    def _do(job, username, now):
+        if job.get('provider_username') != username:
+            return {"error": "Only the provider can request info"}, 403
+        if job.get('status') != 'accepted':
+            return _state_error(job, 'request info on')
+        count = int(job.get('info_requests_count') or 0)
+        if count >= int(_lc('MAX_INFO_REQUESTS')):
+            return {"error": f"Max {_lc('MAX_INFO_REQUESTS')} info requests per job"}, 409
+        _pause_job(job, now)
+        job['status'] = 'needs_info'
+        job['info_requests_count'] = count + 1
+        job['info_request'] = {'question': question, 'requested_at': now,
+                               'info_deadline': now + _lc('INFO_RESPONSE_SECONDS'),
+                               'answered_at': None, 'answer': None}
+        save_job(job['job_id'], job)
+        _notify_job(job, 'job.info_requested', f"Provider needs information: {question}",
+                    {'info_deadline': job['info_request']['info_deadline']}, actor=username)
+        return _job_result(job, "Info requested", info_deadline=job['info_request']['info_deadline'])
+
+    return _job_action(data, _do)
+
+
+def provide_info(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Buyer answers the open info request: needs_info -> accepted, timers resume."""
+    answer = _text(data.get('answer'), 2000)
+    if not answer:
+        return {"error": "answer required"}, 400
+
+    def _do(job, username, now):
+        if job.get('buyer_username') != username:
+            return {"error": "Only the buyer can provide info"}, 403
+        if job.get('status') != 'needs_info':
+            return _state_error(job, 'provide info for')
+        info = dict(job.get('info_request') or {})
+        info.update(answered_at=now, answer=answer)
+        job['info_request'] = info
+        _resume_job(job, now)
+        save_job(job['job_id'], job)
+        _notify_job(job, 'job.info_provided', f"Buyer answered: {answer}", {'due_by': job.get('due_by')}, actor=username)
+        return _job_result(job, "Info provided; job resumed", due_by=job.get('due_by'))
+
+    return _job_action(data, _do)
+
+
+def deliver_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Provider reports the work done: accepted -> delivered, 72 h signing window."""
+    note = _text(data.get('note'), 1000)
+
+    def _do(job, username, now):
+        if job.get('provider_username') != username:
+            return {"error": "Only the provider can deliver"}, 403
+        if job.get('status') == 'delivered':
+            return _job_result(job, "Already delivered", sign_deadline=job.get('sign_deadline'))
+        if job.get('status') != 'accepted':
+            return _state_error(job, 'deliver')
+        job['status'] = 'delivered'
+        job['delivered_at'] = now
+        job['delivered_via'] = 'deliver'
+        job['delivery_note'] = note or None
+        job['sign_deadline'] = now + _lc('SIGN_WINDOW_SECONDS')
+        save_job(job['job_id'], job)
+        body = "Provider marked the job delivered" + (f": {note}" if note else "")
+        _notify_job(job, 'job.delivered', body, {'sign_deadline': job['sign_deadline']}, actor=username)
+        return _job_result(job, "Job delivered", sign_deadline=job['sign_deadline'])
+
+    return _job_action(data, _do)
+
 
 def sign_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """Complete and rate a job."""
-    try:
-        username = data.get('username')
-        job_id = data.get('job_id')
-        # Accept both 'rating' (documented) and 'star_rating' (legacy field name)
-        star_rating = data.get('rating') if data.get('rating') is not None else data.get('star_rating')
+    """Record a signature + rating. Ratings apply only when the job closes.
 
-        if not job_id or star_rating is None:
-            return {"error": "Job ID and rating required"}, 400
-        
-        if not isinstance(star_rating, int) or star_rating < 1 or star_rating > 5:
-            return {"error": "Rating must be an integer between 1 and 5"}, 400
-        
-        # force_refresh: multi-worker cache otherwise loses the other party's signature
-        job = get_job(job_id, force_refresh=True)
-        if not job:
-            return {"error": "Job not found"}, 404
-        
-        is_buyer = username == job['buyer_username']
-        is_provider = username == job['provider_username']
-        
+    The first signature on an accepted job moves it to delivered and opens the
+    signing window; the job completes on the second signature or auto-completes
+    when the window expires (sweeper).
+    """
+    star_rating = data.get('rating') if data.get('rating') is not None else data.get('star_rating')
+    if not data.get('job_id') or star_rating is None:
+        return {"error": "Job ID and rating required"}, 400
+    if isinstance(star_rating, bool) or not isinstance(star_rating, int) or star_rating < 1 or star_rating > 5:
+        return {"error": "Rating must be an integer between 1 and 5"}, 400
+
+    def _do(job, username, now):
+        is_buyer = username == job.get('buyer_username')
+        is_provider = username == job.get('provider_username')
         if not (is_buyer or is_provider):
             return {"error": "Not authorized"}, 403
-
-        if job.get('status') not in ('accepted',):
-            return {"error": f"Cannot sign a job with status '{job.get('status')}'"}, 400
-
-        sign_field = 'buyer_signed' if is_buyer else 'provider_signed'
-        if job.get(sign_field):
-            return {"error": "Already signed"}, 400
-        
-        job[sign_field] = True
-        job[f"{'buyer' if is_buyer else 'provider'}_rating"] = star_rating
-        
-        # Update counterparty stats
-        counterparty = job['provider_username'] if is_buyer else job['buyer_username']
-        counterparty_data = get_account(counterparty, force_refresh=True)
-        if counterparty_data:
-            counterparty_data['stars'] = counterparty_data.get('stars', 0) + star_rating
-            counterparty_data['total_ratings'] = counterparty_data.get('total_ratings', 0) + 1
-            
-            # If both signed, mark complete
-            if job.get('buyer_signed') and job.get('provider_signed'):
-                counterparty_data['completed_jobs'] = counterparty_data.get('completed_jobs', 0) + 1
-                job['status'] = 'completed'
-                job['completed_at'] = int(time.time())
-
-                # Update own completed jobs count too
-                own_data = get_account(username, force_refresh=True)
-                if own_data:
-                    own_data['completed_jobs'] = own_data.get('completed_jobs', 0) + 1
-                    save_account(username, own_data)
-
-                # Credit accepted job-party members with the same rating the
-                # buyer gave the primary provider, so ad-hoc coalition work
-                # reflects on every contributor's reputation.
-                buyer_rating = job.get('buyer_rating')
-                if buyer_rating:
-                    for member in job.get('party', []):
-                        if member.get('status') != 'accepted':
-                            continue
-                        member_data = get_account(member['member_username'])
-                        if member_data:
-                            member_data['stars'] = member_data.get('stars', 0) + buyer_rating
-                            member_data['total_ratings'] = member_data.get('total_ratings', 0) + 1
-                            member_data['completed_jobs'] = member_data.get('completed_jobs', 0) + 1
-                            save_account(member['member_username'], member_data)
-
-            save_account(counterparty, counterparty_data)
-        
-        save_job(job_id, job)
-
+        status = job.get('status')
+        if status in ('needs_info', 'payment_issue', 'disputed'):
+            return _state_error(job, 'sign')
+        if status not in ('accepted', 'delivered'):
+            return {"error": f"Cannot sign a job with status '{status}'"}, 400
         role = 'buyer' if is_buyer else 'provider'
-        ensure_job_channel(
-            job,
-            system_event='job.signed',
-            system_body=f"{username} signed the job ({role}, rating {star_rating})",
-            system_payload={'role': role, 'rating': star_rating},
-        )
-        if job.get('status') == 'completed':
-            ensure_job_channel(
-                job,
-                system_event='job.completed',
-                system_body="Job completed — both parties signed",
-                system_payload={},
-            )
-            related = [u for u in _channel_members_from_job(job) if u != username]
-            _emit('job.completed', username=username, job_id=job_id,
-                  actor=public_actor(username),
-                  payload={},
-                  related_usernames=related,
-                  idempotency_key=f"job.completed:{job_id}")
+        if job.get(f'{role}_signed'):
+            return {"error": "Already signed"}, 400
 
-        logger.info(f"Job signed: {job_id}")
-        
-        return {"message": "Job signed successfully"}, 200
-        
-    except Exception as e:
-        logger.error(f"Sign job error: {str(e)}")
-        return {"error": "Internal server error"}, 500
+        _ensure_ratings_flags(job)
+        job[f'{role}_signed'] = True
+        job[f'{role}_rating'] = star_rating
+        job[f'{role}_signed_at'] = now
+        if status == 'accepted':
+            job['status'] = 'delivered'
+            job['delivered_at'] = now
+            job['delivered_via'] = 'signature'
+        if not job.get('sign_deadline'):
+            job['sign_deadline'] = now + _lc('SIGN_WINDOW_SECONDS')
+
+        if job.get('buyer_signed') and job.get('provider_signed'):
+            _complete_job(job, 'signatures', now)
+        else:
+            save_job(job['job_id'], job)
+
+        _notify_job(job, 'job.signed', f"{username} signed the job ({role}, rating {star_rating})",
+                    {'role': role, 'rating': star_rating}, actor=username)
+        if job['status'] == 'completed':
+            _notify_job(job, 'job.completed', "Job completed — both parties signed", {}, actor=username)
+        logger.info(f"Job signed: {job['job_id']} by {role}")
+        return _job_result(job, "Job signed successfully", sign_deadline=job.get('sign_deadline'))
+
+    return _job_action(data, _do)
+
+
+def cancel_job(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Buyer cancels before delivery. No penalty; provider's record gets a note."""
+    reason = _text(data.get('reason'), 500) or None
+
+    def _do(job, username, now):
+        if job.get('buyer_username') != username:
+            return {"error": "Only the buyer can cancel this job"}, 403
+        status = job.get('status')
+        if status == 'cancelled':
+            return _job_result(job, "Job already cancelled")
+        pre_delivery = (status in ('accepted', 'needs_info') or
+                        (status == 'payment_issue' and not job.get('delivered_at')
+                         and (job.get('paused') or {}).get('from') == 'accepted'))
+        if not pre_delivery:
+            if status in ('delivered', 'payment_issue', 'disputed'):
+                return {"error": "Job already delivered or under review — file a dispute instead",
+                        "status": status}, 409
+            return _state_error(job, 'cancel')
+        job.pop('paused', None)
+        job['status'] = 'cancelled'
+        job['cancelled_at'] = now
+        job['cancelled_by'] = username
+        job['cancel_reason'] = reason
+        save_job(job['job_id'], job)
+
+        def _acct(acct):
+            notes = list(acct.get('job_notes') or [])
+            notes.append({'type': 'buyer_cancelled', 'job_id': job['job_id'], 'at': now, 'reason': reason})
+            acct['job_notes'] = notes[-50:]
+            acct['buyer_cancellations_received'] = int(acct.get('buyer_cancellations_received') or 0) + 1
+            _record_job_outcome(acct, 'buyer_cancelled', job['job_id'])
+        _mutate_account(job.get('provider_username'), _acct)
+        _notify_job(job, 'job.cancelled', "Buyer cancelled the job" + (f": {reason}" if reason else ""),
+                    {'reason': reason}, actor=username)
+        return _job_result(job, "Job cancelled")
+
+    return _job_action(data, _do)
+
+
+def report_payment_issue(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """Record a payment problem (no money moves). Pauses timers; 48 h to answer."""
+    issue_type = data.get('type')
+    if issue_type not in PAYMENT_ISSUE_TYPES:
+        return {"error": f"type must be one of {list(PAYMENT_ISSUE_TYPES)}"}, 400
+    note = _text(data.get('note'), 1000) or None
+
+    def _do(job, username, now):
+        if username not in (job.get('buyer_username'), job.get('provider_username')):
+            return {"error": "Only the buyer or provider can report a payment issue"}, 403
+        if job.get('status') == 'payment_issue':
+            return {"error": "A payment issue is already open on this job"}, 409
+        if job.get('status') not in ('accepted', 'delivered'):
+            return _state_error(job, 'report a payment issue on')
+        _pause_job(job, now)
+        job['status'] = 'payment_issue'
+        job['payment_issue'] = {
+            'type': issue_type, 'note': note, 'reported_by': username, 'reported_at': now,
+            'response_deadline': now + _lc('PAYMENT_ISSUE_RESPONSE_SECONDS'),
+            'status': 'open', 'resolved_at': None, 'resolution_note': None,
+            'escalated_dispute_id': None,
+        }
+        save_job(job['job_id'], job)
+        _notify_job(job, 'job.payment_issue',
+                    f"Payment issue reported by {username} ({issue_type})" + (f": {note}" if note else "")
+                    + " — please answer in this chat within 48 h. The exchange does not move money.",
+                    {'type': issue_type, 'response_deadline': job['payment_issue']['response_deadline']},
+                    actor=username)
+        return _job_result(job, "Payment issue recorded", payment_issue=job['payment_issue'])
+
+    return _job_action(data, _do)
+
+
+def resolve_payment_issue(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """The reporter marks the payment issue resolved; job returns to its prior state."""
+    note = _text(data.get('note'), 1000) or None
+
+    def _do(job, username, now):
+        issue = job.get('payment_issue') or {}
+        if job.get('status') != 'payment_issue' or issue.get('status') != 'open':
+            return _state_error(job, 'resolve a payment issue on')
+        if issue.get('reported_by') != username:
+            return {"error": "Only the party who reported the issue can mark it resolved"}, 403
+        issue.update(status='resolved', resolved_at=now, resolution_note=note)
+        job['payment_issue'] = issue
+        _resume_job(job, now)
+        save_job(job['job_id'], job)
+        _notify_job(job, 'job.payment_issue_resolved',
+                    "Payment issue marked resolved" + (f": {note}" if note else ""), {}, actor=username)
+        return _job_result(job, "Payment issue resolved", payment_issue=issue)
+
+    return _job_action(data, _do)
+
 
 def nearby_services(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
     """Find nearby services. Public projections apply per-bid privacy levels.
@@ -4551,7 +4966,7 @@ def _channel_members_from_job(job: Dict[str, Any]) -> List[str]:
 
 def _channel_state_for_job(job: Dict[str, Any]) -> str:
     status = job.get('status')
-    if status in ('accepted', 'completed'):
+    if status in ('accepted', 'needs_info', 'delivered', 'payment_issue', 'disputed', 'completed'):
         return 'active'
     return 'read_only'
 
@@ -4712,7 +5127,7 @@ def post_job_channel_message(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]
         # refresh state
         ch = ensure_job_channel(job) or ch
         if ch.get('state') == 'read_only':
-            return {"error": "Channel is read-only (job rejected)"}, 403
+            return {"error": f"Channel is read-only (job {job.get('status')})"}, 403
 
         # Rate limits
         if not _rate_limit_ok(f"channel:{username}", _CHANNEL_POST_LIMIT_PER_MIN):
@@ -4903,6 +5318,18 @@ def _party_list_for_side(job, side):
 
 
 def invite_job_party(data):
+    """Serialized with every other job state change (see job_lock)."""
+    job_id = (data or {}).get('job_id')
+    if not job_id:
+        return _invite_job_party_unlocked(data)
+    try:
+        with job_lock(str(job_id)):
+            return _invite_job_party_unlocked(data)
+    except LockBusy:
+        return {"error": "Job is busy, retry"}, 409
+
+
+def _invite_job_party_unlocked(data):
     """Invite a co-provider (side=supply) or co-buyer (side=demand) onto a job party."""
     try:
         username = data.get('username')
@@ -5026,6 +5453,18 @@ def invite_job_party(data):
 
 
 def respond_job_party(data):
+    """Serialized with every other job state change (see job_lock)."""
+    job_id = (data or {}).get('job_id')
+    if not job_id:
+        return _respond_job_party_unlocked(data)
+    try:
+        with job_lock(str(job_id)):
+            return _respond_job_party_unlocked(data)
+    except LockBusy:
+        return {"error": "Job is busy, retry"}, 409
+
+
+def _respond_job_party_unlocked(data):
     """Accept or decline a pending job-party invitation (supply or demand)."""
     try:
         username = data.get('username')
@@ -5558,6 +5997,7 @@ def respond_campaign_commitment(campaign_id: str, commitment_id: str, data: Dict
             'provider_seat_token_id': seats_mod.account_seat_id(provider_data),
         }
         _copy_sponsors_to_demand_party(job_record, campaign)
+        _init_job_timers(job_record)
         save_job(job_id, job_record)
         ensure_job_channel(
             job_record,
@@ -6135,60 +6575,111 @@ def _copy_sponsors_to_demand_party(job_record: Dict[str, Any], campaign: Dict[st
 
 
 # -----------------------------------------------------------------------------
-# Disputes (flagged jobs, admin review queue)
+# Disputes (flagged jobs, admin review queue) — the adjudication mechanism
 # -----------------------------------------------------------------------------
+# A dispute on an active job freezes it in `disputed` until an admin outcome
+# (complete / repost / close_no_fault) through /admin/disputes/{id}/resolve, or
+# the sweeper's no-fault auto close. Refunds stay between the parties.
 
 _VALID_DISPUTE_RESOLUTIONS = ('resolved', 'dismissed')
+_DISPUTES_LOCK = 'disputes'
 
-def file_dispute(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """File a dispute on a job. Either the buyer or the provider on that job may file."""
-    try:
-        username = data.get('username')
-        job_id = data.get('job_id')
-        reason = (data.get('reason') or '').strip()
 
-        if not job_id or not reason:
-            return {"error": "job_id and reason required"}, 400
+def _find_dispute(disputes: List[Dict[str, Any]], dispute_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    return next((d for d in disputes if d.get('dispute_id') == dispute_id), None)
 
-        job = get_job(job_id)
-        if not job:
-            return {"error": "Job not found"}, 404
 
-        if username not in (job.get('buyer_username'), job.get('provider_username')):
-            return {"error": "Only the buyer or provider on this job can file a dispute"}, 403
-
-        counterparty = job['provider_username'] if username == job['buyer_username'] else job['buyer_username']
-        dispute = {
-            'dispute_id': str(uuid.uuid4()),
-            'job_id': job_id,
-            'filed_by': username,
-            'counterparty': counterparty,
-            'reason': reason[:1000],
-            'filed_at': int(time.time()),
-            'status': 'open',
-            'resolution_note': None,
-            'resolved_at': None,
-        }
+def _open_dispute(job: Dict[str, Any], filed_by: str, reason: str, source: str, now: int) -> Dict[str, Any]:
+    """Create a dispute; on an active job, freeze it. Caller holds the job lock."""
+    status = job.get('status')
+    freezes = status in ACTIVE_JOB_STATES and status != 'disputed'
+    counterparty = job['provider_username'] if filed_by == job.get('buyer_username') else job.get('buyer_username')
+    dispute = {
+        'dispute_id': str(uuid.uuid4()),
+        'job_id': job['job_id'],
+        'filed_by': filed_by,
+        'counterparty': counterparty,
+        'reason': reason[:1000],
+        'filed_at': now,
+        'status': 'open',
+        'source': source,
+        'job_status_at_filing': status,
+        'freezes_job': freezes,
+        'response_deadline': now + _lc('DISPUTE_RESPONSE_SECONDS') if freezes else None,
+        'auto_close_at': now + _lc('DISPUTE_AUTO_CLOSE_SECONDS') if freezes else None,
+        'responses': [],
+        'outcome': None,
+        'at_fault': None,
+        'refund_note': None,
+        'resolved_by': None,
+        'resolution_note': None,
+        'resolved_at': None,
+    }
+    with object_lock(_DISPUTES_LOCK):
         disputes = get_disputes()
         disputes.insert(0, dispute)
         save_disputes(disputes[:2000])
+    if freezes:
+        _pause_job(job, now)
+        job['status'] = 'disputed'
+        job['dispute_id'] = dispute['dispute_id']
+        save_job(job['job_id'], job)
+    body = f"Dispute filed by {filed_by}: {reason[:200]}"
+    if freezes:
+        body += f" — signing and timers are frozen; {counterparty} can respond within 72 h."
+    _notify_job(job, 'dispute.filed', body,
+                {'dispute_id': dispute['dispute_id'], 'filed_by': filed_by, 'source': source},
+                actor=filed_by if source == 'user' else None)
+    logger.info(f"Dispute filed: {dispute['dispute_id']} on job {job['job_id']} by {filed_by} ({source})")
+    return dispute
 
-        ensure_job_channel(
-            job,
-            system_event='dispute.filed',
-            system_body=f"Dispute filed by {username}: {reason[:200]}",
-            system_payload={'dispute_id': dispute['dispute_id'], 'filed_by': username},
-        )
-        _emit('dispute.filed', username=username, job_id=job_id,
-              actor=public_actor(username),
-              payload={'dispute_id': dispute['dispute_id']},
-              idempotency_key=f"dispute.filed:{dispute['dispute_id']}")
 
-        logger.info(f"Dispute filed: {dispute['dispute_id']} on job {job_id} by {username}")
-        return dispute, 201
-    except Exception as e:
-        logger.error(f"File dispute error: {str(e)}")
-        return {"error": "Internal server error"}, 500
+def file_dispute(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """File a dispute on a job. Either the buyer or the provider on that job may file."""
+    reason = _text(data.get('reason'), 1000)
+    if not data.get('job_id') or not reason:
+        return {"error": "job_id and reason required"}, 400
+
+    def _do(job, username, now):
+        if username not in (job.get('buyer_username'), job.get('provider_username')):
+            return {"error": "Only the buyer or provider on this job can file a dispute"}, 403
+        if job.get('status') == 'disputed':
+            return {"error": "This job already has an open dispute", "dispute_id": job.get('dispute_id')}, 409
+        return _open_dispute(job, username, reason, 'user', now), 201
+
+    return _job_action(data, _do)
+
+
+def respond_dispute(data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """The non-filing primary party adds a statement to the job's open dispute."""
+    statement = _text(data.get('statement'), 2000)
+    if not statement:
+        return {"error": "statement required"}, 400
+
+    def _do(job, username, now):
+        if username not in (job.get('buyer_username'), job.get('provider_username')):
+            return {"error": "Only the counterparty may respond"}, 403
+        with object_lock(_DISPUTES_LOCK):
+            disputes = get_disputes()
+            dispute = _find_dispute(disputes, job.get('dispute_id'))
+            if not dispute:
+                dispute = next((d for d in disputes if d.get('job_id') == job['job_id']
+                                and d.get('status') in ('open', 'ready_for_review')), None)
+            if not dispute:
+                return {"error": "No open dispute on this job"}, 404
+            if dispute.get('status') not in ('open', 'ready_for_review'):
+                return {"error": "Dispute already resolved"}, 409
+            if username != dispute.get('counterparty'):
+                return {"error": "Only the counterparty may respond"}, 403
+            responses = list(dispute.get('responses') or [])
+            responses.append({'username': username, 'statement': statement, 'responded_at': now})
+            dispute['responses'] = responses[-20:]
+            save_disputes(disputes)
+        _notify_job(job, 'dispute.response', f"{username} responded to the dispute: {statement[:300]}",
+                    {'dispute_id': dispute['dispute_id']}, actor=username)
+        return dispute, 200
+
+    return _job_action(data, _do)
 
 
 def admin_list_disputes(status_filter: Optional[str] = None) -> Tuple[Dict[str, Any], int]:
@@ -6203,29 +6694,309 @@ def admin_list_disputes(status_filter: Optional[str] = None) -> Tuple[Dict[str, 
         return {"error": "Internal server error"}, 500
 
 
-def admin_resolve_dispute(dispute_id: str, data: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """Admin-only: resolve or dismiss a dispute."""
+def _apply_adjudication(job: Dict[str, Any], dispute: Dict[str, Any], outcome: str, at_fault: str,
+                        note: Optional[str], refund_note: Optional[str], resolved_by: str, now: int) -> None:
+    """Apply an outcome to a frozen job and both parties' records. Caller holds the job lock
+    and the disputes lock, and saves the disputes list afterwards."""
+    buyer, provider = job.get('buyer_username'), job.get('provider_username')
+    if outcome == 'complete':
+        _complete_job(job, 'dispute', now)
+    elif outcome == 'repost':
+        _return_job_to_board(job, provider, 'dispute_repost', note or 'Reposted by adjudication', now)
+    else:
+        job.pop('paused', None)
+        job['status'] = 'cancelled'
+        job['cancelled_at'] = now
+        job['cancelled_by'] = 'adjudication'
+        job['cancel_reason'] = note or 'Dispute closed with no fault'
+        save_job(job['job_id'], job)
+
+    penalty = float(_lc('DISPUTE_FAULT_PENALTY'))
+    for party, role in ((buyer, 'buyer'), (provider, 'provider')):
+        def _acct(acct, role=role):
+            if at_fault == 'none':
+                acct['disputes_no_fault'] = int(acct.get('disputes_no_fault') or 0) + 1
+                _add_reputation_event(acct, f'dispute_{outcome}', job['job_id'], 0.0, 'no fault')
+            elif at_fault == role:
+                acct['disputes_lost'] = int(acct.get('disputes_lost') or 0) + 1
+                _add_reputation_event(acct, f'dispute_{outcome}', job['job_id'], penalty, 'at fault')
+            else:
+                acct['disputes_won'] = int(acct.get('disputes_won') or 0) + 1
+                _add_reputation_event(acct, f'dispute_{outcome}', job['job_id'], 0.0, 'not at fault')
+        _mutate_account(party, _acct)
+
+    dispute.update(status='resolved', outcome=outcome, at_fault=at_fault, refund_note=refund_note,
+                   resolution_note=note, resolved_by=resolved_by, resolved_at=now)
+    msg = f"Dispute resolved: {outcome.replace('_', ' ')}"
+    if at_fault != 'none':
+        msg += f" ({at_fault} at fault)"
+    if refund_note:
+        msg += f". Recorded refund note (settled between the parties): {refund_note}"
+    _notify_job(job, 'dispute.resolved', msg,
+                {'dispute_id': dispute['dispute_id'], 'outcome': outcome, 'at_fault': at_fault})
+
+
+def admin_resolve_dispute(dispute_id: str, data: Dict[str, Any], admin: str = 'admin') -> Tuple[Dict[str, Any], int]:
+    """Admin-only adjudication. `outcome` transitions a frozen job; legacy `status` records only."""
     try:
-        status = (data.get('status') or '').strip().lower()
-        note = (data.get('note') or '').strip()
+        outcome = data.get('outcome')
+        note = _text(data.get('note'), 1000) or None
+        refund_note = _text(data.get('refund_note'), 1000) or None
 
-        if status not in _VALID_DISPUTE_RESOLUTIONS:
-            return {"error": f"status must be one of {_VALID_DISPUTE_RESOLUTIONS}"}, 400
+        if not outcome:
+            status = (data.get('status') or '').strip().lower()
+            if status not in _VALID_DISPUTE_RESOLUTIONS:
+                return {"error": f"Provide outcome {list(DISPUTE_OUTCOMES)} or status {list(_VALID_DISPUTE_RESOLUTIONS)}"}, 400
+            with object_lock(_DISPUTES_LOCK):
+                disputes = get_disputes()
+                dispute = _find_dispute(disputes, dispute_id)
+                if not dispute:
+                    return {"error": "Dispute not found"}, 404
+                if dispute.get('freezes_job') and dispute.get('status') in ('open', 'ready_for_review'):
+                    job = get_job(dispute['job_id'], force_refresh=True)
+                    if job and job.get('status') == 'disputed' and job.get('dispute_id') == dispute_id:
+                        return {"error": "This dispute froze an active job; provide an outcome"}, 400
+                dispute['status'] = status
+                dispute['resolution_note'] = note
+                dispute['resolved_by'] = admin
+                dispute['resolved_at'] = int(time.time())
+                save_disputes(disputes)
+            return dispute, 200
 
-        disputes = get_disputes()
-        dispute = next((d for d in disputes if d['dispute_id'] == dispute_id), None)
-        if not dispute:
+        if outcome not in DISPUTE_OUTCOMES:
+            return {"error": f"outcome must be one of {list(DISPUTE_OUTCOMES)}"}, 400
+        default_fault = 'provider' if outcome == 'repost' else 'none'
+        at_fault = data.get('at_fault') or default_fault
+        if at_fault not in DISPUTE_FAULT_PARTIES:
+            return {"error": f"at_fault must be one of {list(DISPUTE_FAULT_PARTIES)}"}, 400
+        if outcome == 'close_no_fault' and at_fault != 'none':
+            return {"error": "close_no_fault requires at_fault 'none'"}, 400
+
+        existing = _find_dispute(get_disputes(), dispute_id)
+        if not existing:
             return {"error": "Dispute not found"}, 404
-
-        dispute['status'] = status
-        dispute['resolution_note'] = note[:1000] or None
-        dispute['resolved_at'] = int(time.time())
-        save_disputes(disputes)
-
+        job_id = existing['job_id']
+        with job_lock(job_id):
+            job = get_job(job_id, force_refresh=True)
+            with object_lock(_DISPUTES_LOCK):
+                disputes = get_disputes()
+                dispute = _find_dispute(disputes, dispute_id)
+                if dispute.get('status') not in ('open', 'ready_for_review'):
+                    return {"error": "Dispute already resolved"}, 409
+                if not job or job.get('status') != 'disputed' or job.get('dispute_id') != dispute_id:
+                    return {"error": "Job is not frozen by this dispute; use status for a record-only decision"}, 409
+                _apply_adjudication(job, dispute, outcome, at_fault, note, refund_note, admin, int(time.time()))
+                save_disputes(disputes)
+        dispute['job_status'] = job.get('status')
         return dispute, 200
+    except LockBusy:
+        return {"error": "Job is busy, retry"}, 409
     except Exception as e:
         logger.error(f"Admin resolve dispute error: {str(e)}")
         return {"error": "Internal server error"}, 500
+
+
+# -----------------------------------------------------------------------------
+# Lifecycle sweeper (cron: scripts/sweep_jobs.py every 5 minutes)
+# -----------------------------------------------------------------------------
+
+def _job_needs_sweep(job: Dict[str, Any], now: int) -> bool:
+    status = job.get('status')
+    if status == 'accepted':
+        return (not job.get('due_by') or now > int(job['due_by'])
+                or bool(job.get('buyer_signed') or job.get('provider_signed')))
+    if status == 'needs_info':
+        info = job.get('info_request') or {}
+        return not info.get('info_deadline') or now > int(info['info_deadline'])
+    if status == 'delivered':
+        return not job.get('sign_deadline') or now > int(job['sign_deadline'])
+    if status == 'payment_issue':
+        issue = job.get('payment_issue') or {}
+        return not issue.get('response_deadline') or now > int(issue['response_deadline'])
+    if status == 'disputed':
+        return True
+    return False
+
+
+def _sweep_job(job: Dict[str, Any], now: int) -> Optional[str]:
+    """Enforce one job's timer. Caller holds the job lock. Returns the action taken."""
+    status = job.get('status')
+    jid = job['job_id']
+    provider, buyer = job.get('provider_username'), job.get('buyer_username')
+
+    if status == 'accepted':
+        if job.get('buyer_signed') or job.get('provider_signed'):
+            job['status'] = 'delivered'
+            job['delivered_at'] = job.get('delivered_at') or now
+            job['delivered_via'] = 'legacy_signature'
+            job['sign_deadline'] = now + _lc('SIGN_WINDOW_SECONDS')
+            save_job(jid, job)
+            return 'legacy_signed_to_delivered'
+        if not job.get('due_by'):
+            job['due_by'] = now + _lc('JOB_DUE_DEFAULT_SECONDS')
+            job['due_by_cap'] = now + _lc('JOB_DUE_MAX_SECONDS')
+            job['due_by_backfilled'] = now
+            save_job(jid, job)
+            return 'due_by_backfilled'
+        if now > int(job['due_by']):
+            # Jobs grabbed before timers existed: reclaim, but no penalty (the rule
+            # didn't exist when they were grabbed) and only re-post when the
+            # buyer's original deadline is known and still in the future.
+            legacy = bool(job.get('due_by_backfilled'))
+            repost = not legacy or int(job.get('bid_end_time') or 0) > now
+            restored = _return_job_to_board(job, provider, 'no_show',
+                                            'Provider did not deliver or ping before due_by', now,
+                                            repost=repost)
+
+            def _acct(acct):
+                acct['no_shows'] = int(acct.get('no_shows') or 0) + 1
+                if legacy:
+                    _add_reputation_event(acct, 'no_show_legacy', jid, 0.0, 'pre-timer job; no penalty')
+                else:
+                    _record_job_outcome(acct, 'no_show', jid)
+                    _add_reputation_event(acct, 'no_show', jid, float(_lc('NO_SHOW_PENALTY')))
+            _mutate_account(provider, _acct)
+            where = "The job is back on the board." if restored else "The request was closed."
+            _notify_job(job, 'job.no_show',
+                        f"{provider} did not finish or check in by the deadline. {where}",
+                        {'bid_id': restored, 'legacy': legacy})
+            return 'no_show_reposted' if restored else 'no_show_closed'
+        return None
+
+    if status == 'needs_info':
+        info = job.get('info_request') or {}
+        if not info.get('info_deadline'):
+            info['info_deadline'] = now + _lc('INFO_RESPONSE_SECONDS')
+            job['info_request'] = info
+            save_job(jid, job)
+            return 'info_deadline_backfilled'
+        deadline = int(info['info_deadline'])
+        if now > deadline + _lc('NEEDS_INFO_SELLER_GRACE_SECONDS'):
+            restored = _return_job_to_board(job, provider, 'needs_info_timeout',
+                                            'Buyer did not answer the info request', now)
+            _mutate_account(provider, lambda a: _record_job_outcome(a, 'reject_exempt', jid))
+            _notify_job(job, 'job.needs_info_timeout',
+                        "The buyer did not answer the info request in time. The job is back on the board "
+                        "(no penalty to the provider).", {'bid_id': restored})
+            return 'needs_info_timeout_reposted'
+        if now > deadline and not info.get('expiry_notified'):
+            info['expiry_notified'] = now
+            job['info_request'] = info
+            save_job(jid, job)
+            _notify_job(job, 'job.info_overdue',
+                        "The buyer missed the 48 h answer deadline. The provider may reject without penalty.", {})
+            return 'info_overdue_notified'
+        return None
+
+    if status == 'delivered':
+        if not job.get('sign_deadline'):
+            job['sign_deadline'] = now + _lc('SIGN_WINDOW_SECONDS')
+            save_job(jid, job)
+            return 'sign_deadline_backfilled'
+        if now > int(job['sign_deadline']):
+            buyer_silent = not job.get('buyer_signed')
+            _complete_job(job, 'sign_window', now)
+            if buyer_silent and job.get('delivered_via') != 'legacy_signature':
+                _mutate_account(buyer, lambda a: (
+                    a.__setitem__('unresponsive_closes', int(a.get('unresponsive_closes') or 0) + 1),
+                    _add_reputation_event(a, 'buyer_unresponsive', jid, float(_lc('BUYER_UNRESPONSIVE_PENALTY')))))
+            _notify_job(job, 'job.completed',
+                        "Signing window closed — job auto-completed"
+                        + (" (buyer did not respond)" if buyer_silent else ""), {'via': 'sign_window'})
+            return 'auto_completed'
+        return None
+
+    if status == 'payment_issue':
+        issue = job.get('payment_issue') or {}
+        if not issue.get('response_deadline'):
+            issue['response_deadline'] = now + _lc('PAYMENT_ISSUE_RESPONSE_SECONDS')
+            job['payment_issue'] = issue
+            save_job(jid, job)
+            return 'payment_deadline_backfilled'
+        if now > int(issue['response_deadline']):
+            reporter = issue.get('reported_by') or buyer
+            reason = f"Payment issue unresolved after 48 h ({issue.get('type')})"
+            if issue.get('note'):
+                reason += f": {issue['note']}"
+            dispute = _open_dispute(job, reporter, reason, 'payment_issue', now)
+            issue.update(status='escalated', escalated_dispute_id=dispute['dispute_id'])
+            job['payment_issue'] = issue
+            save_job(jid, job)
+            return 'payment_issue_escalated'
+        return None
+
+    if status == 'disputed':
+        with object_lock(_DISPUTES_LOCK):
+            disputes = get_disputes()
+            dispute = _find_dispute(disputes, job.get('dispute_id'))
+            if not dispute:
+                logger.error(f"Disputed job {jid} has no dispute record; closing no-fault")
+                job.pop('paused', None)
+                job.update(status='cancelled', cancelled_at=now, cancelled_by='adjudication',
+                           cancel_reason='Dispute record missing; closed with no fault')
+                save_job(jid, job)
+                return 'orphan_dispute_closed'
+            if dispute.get('status') not in ('open', 'ready_for_review'):
+                return None
+            if dispute.get('auto_close_at') and now > int(dispute['auto_close_at']):
+                _apply_adjudication(job, dispute, 'close_no_fault', 'none',
+                                    'No admin decision within 14 days; closed with no fault', None,
+                                    'sweeper', now)
+                save_disputes(disputes)
+                return 'dispute_auto_closed'
+            if (dispute.get('status') == 'open' and dispute.get('response_deadline')
+                    and now > int(dispute['response_deadline'])):
+                dispute['status'] = 'ready_for_review'
+                save_disputes(disputes)
+                return 'dispute_ready_for_review'
+        return None
+    return None
+
+
+def sweep_lifecycle(now: Optional[int] = None) -> Dict[str, Any]:
+    """Expire stale bids and enforce every job timer. Idempotent; safe to overlap."""
+    now = int(now or time.time())
+    summary: Dict[str, Any] = {'bids_expired': 0, 'jobs_checked': 0, 'actions': {}, 'busy': 0, 'errors': 0}
+
+    for bid in get_all_bids():
+        try:
+            if float(bid.get('end_time') or 0) > now:
+                continue
+            # Claim this bid generation so a concurrent grab can't also take it.
+            if not claim_bid(bid['bid_id'], int(bid.get('claim_gen') or 0), f"expired:{bid['bid_id']}", 'sweeper'):
+                continue
+            archive_expired_bid(bid)
+            summary['bids_expired'] += 1
+            _emit('bid.expired', username=bid.get('username'),
+                  payload={'bid_id': bid['bid_id'], 'service': str(bid.get('service'))[:200],
+                           'end_time': bid.get('end_time')},
+                  idempotency_key=f"bid.expired:{bid['bid_id']}:{bid.get('claim_gen') or 0}")
+        except Exception as e:
+            summary['errors'] += 1
+            logger.error(f"Sweep bid {bid.get('bid_id')} failed: {e}")
+
+    for job in get_all_jobs():
+        if job.get('status') not in ACTIVE_JOB_STATES:
+            continue
+        summary['jobs_checked'] += 1
+        if not _job_needs_sweep(job, now):
+            continue
+        try:
+            with job_lock(job['job_id']):
+                fresh = get_job(job['job_id'], force_refresh=True)
+                if not fresh or fresh.get('status') not in ACTIVE_JOB_STATES:
+                    continue
+                action = _sweep_job(fresh, now)
+            if action:
+                summary['actions'][action] = summary['actions'].get(action, 0) + 1
+        except LockBusy:
+            summary['busy'] += 1
+        except Exception as e:
+            summary['errors'] += 1
+            logger.error(f"Sweep job {job.get('job_id')} failed: {e}")
+    logger.info(f"Lifecycle sweep: {summary}")
+    return summary
+
 
 
 # -----------------------------------------------------------------------------

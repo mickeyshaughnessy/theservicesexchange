@@ -98,6 +98,28 @@ SMTP_PASSWORD = ''
 SMTP_FROM = ''
 SMTP_USE_TLS = True
 
+# Job lifecycle (docs/job_lifecycle_plan.md). All optional; defaults shown.
+# The exchange never moves money — these only drive timers and reputation.
+# JOB_DUE_DEFAULT_SECONDS = 86400            # due_by after grab
+# JOB_PING_EXTEND_SECONDS = 14400            # /job_ping pushes due_by to now + this
+# JOB_DUE_MAX_SECONDS = 604800               # due_by cap after grab
+# SIGN_WINDOW_SECONDS = 259200               # delivered / first-signature window
+# INFO_RESPONSE_SECONDS = 172800             # buyer answer window (needs_info)
+# NEEDS_INFO_SELLER_GRACE_SECONDS = 86400    # then job returns to board, no penalty
+# MAX_INFO_REQUESTS = 3
+# PAYMENT_ISSUE_RESPONSE_SECONDS = 172800    # then auto-escalate to dispute
+# DISPUTE_RESPONSE_SECONDS = 259200
+# DISPUTE_AUTO_CLOSE_SECONDS = 1209600       # close no-fault if no admin outcome
+# REJECT_RATE_WINDOW = 20
+# REJECT_RATE_MIN_SAMPLE = 5
+# REJECT_RATE_THRESHOLD = 0.34
+# HIGH_REJECT_GRAB_COOLDOWN_SECONDS = 3600
+# REJECT_RATE_PENALTY = 0.1
+# NO_SHOW_PENALTY = 0.5
+# BUYER_UNRESPONSIVE_PENALTY = 0.25
+# DISPUTE_FAULT_PENALTY = 0.5
+# REPUTATION_PENALTY_MAX = 2.5
+
 # Logging
 LOG_LEVEL = 'INFO'
 

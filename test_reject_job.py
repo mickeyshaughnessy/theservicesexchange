@@ -1,43 +1,12 @@
 """Unit tests for /reject_job (job goes back to the board) — no live API/S3."""
-import copy
 import time
 import unittest
 from unittest.mock import patch
 
 import handlers
+from lifecycle_testkit import FakeStore, NOW
 
-NOW = int(time.time())
 ORIG_END = NOW + 7 * 86400
-
-
-class FakeStore:
-    """In-memory stand-ins for the S3-backed bid/job/account helpers."""
-
-    def __init__(self):
-        self.bids, self.jobs = {}, {}
-        self.accounts = {
-            "buyer": {"user_type": "demand"},
-            "botA": {"user_type": "supply"},
-            "botB": {"user_type": "supply"},
-        }
-
-    def patches(self):
-        return [
-            patch("handlers.get_account", side_effect=lambda u, **k: copy.deepcopy(self.accounts.get(u))),
-            patch("handlers.save_account", side_effect=lambda u, d: self.accounts.__setitem__(u, copy.deepcopy(d))),
-            patch("handlers.get_all_bids", side_effect=lambda: [copy.deepcopy(b) for b in self.bids.values()]),
-            patch("handlers.get_bid", side_effect=lambda i: copy.deepcopy(self.bids.get(i))),
-            patch("handlers.save_bid", side_effect=lambda i, d: self.bids.__setitem__(i, copy.deepcopy(d))),
-            patch("handlers.delete_bid", side_effect=lambda i: self.bids.pop(i, None)),
-            patch("handlers.get_job", side_effect=lambda i, force_refresh=False: copy.deepcopy(self.jobs.get(i))),
-            patch("handlers.save_job", side_effect=lambda i, d: self.jobs.__setitem__(i, copy.deepcopy(d))),
-            patch("handlers.calculate_reputation_score", return_value=2.5),
-            patch("handlers.match_service_with_capabilities", return_value=True),
-            patch("handlers.score_capability_match", return_value=100),
-            patch("handlers._emit"),
-            patch("handlers.ensure_job_channel"),
-            patch("handlers.public_actor", return_value={}),
-        ]
 
 
 def _bid():
@@ -54,9 +23,7 @@ class RejectJobTests(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
         self.store.bids["bid-1"] = _bid()
-        for p in self.store.patches():
-            p.start()
-            self.addCleanup(p.stop)
+        self.store.start(self)
 
     def grab(self, user):
         job, status = handlers.grab_job({
@@ -141,7 +108,7 @@ class RejectJobTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.store.jobs[job["job_id"]].update(status="completed")
         resp, status = handlers.reject_job({"username": "botA", "job_id": job["job_id"]})
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 409)
         self.assertNotIn("bid-1", self.store.bids)
 
     def test_validation_and_reason_handling(self):
@@ -168,10 +135,9 @@ class RejectJobTests(unittest.TestCase):
         stored.update(campaign_id="c1", campaign_units=3, campaign_commitment_id="cm1")
         campaign = {"campaign_id": "c1", "units_remaining": 2, "status": "fulfilled",
                     "end_time": NOW + 1000, "commitments": [{"commitment_id": "cm1", "status": "accepted", "job_ids": [job["job_id"]]}]}
-        saved = {}
-        with patch("handlers.get_campaign", return_value=campaign), \
-             patch("handlers.save_campaign", side_effect=lambda i, d: saved.update({i: d})):
-            resp, status = handlers.reject_job({"username": "botA", "job_id": job["job_id"]})
+        self.store.campaigns["c1"] = campaign
+        saved = self.store.campaigns
+        resp, status = handlers.reject_job({"username": "botA", "job_id": job["job_id"]})
         self.assertEqual(status, 200)
         self.assertEqual(saved["c1"]["units_remaining"], 5)
         self.assertEqual(saved["c1"]["status"], "open")

@@ -41,7 +41,7 @@ info:
 
     | Status | Meaning | Timer (server defaults) | On expiry |
     |---|---|---|---|
-    | `accepted` | Provider grabbed the job and is working | `due_by` = grab + 24 h; `/job_ping` extends +4 h, capped at grab + 7 d | Auto-reject back to the board, provider marked **no-show** |
+    | `accepted` | Provider grabbed the job and is working | `due_by` = grab + 24 h; `/job_ping` extends +4 h, capped at grab + 7 d | Auto-reject back to the board, provider marked **no-show** (jobs grabbed before timers existed: no penalty) |
     | `needs_info` | Provider asked the buyer a question (`/request_info`); `due_by` paused | `info_deadline` = 48 h | Provider may reject penalty-free; 24 h later the job returns to the board penalty-free |
     | `delivered` | Provider reported done (`/deliver_job`) or the first signature arrived | `sign_deadline` = 72 h | Auto-complete; buyer who never signed takes an unresponsive reputation hit |
     | `payment_issue` | A party reported a payment problem; other timers paused | `response_deadline` = 48 h | Auto-escalates to a dispute |

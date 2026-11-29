@@ -110,6 +110,7 @@ def test_grab_job_geohash_skips_jobs_outside_cell():
          patch("handlers.get_all_bids", return_value=[sf_bid, denver_bid]), \
          patch("handlers.match_service_with_capabilities", return_value=True), \
          patch("handlers.calculate_reputation_score", return_value=2.5), \
+         patch("handlers.claim_bid", return_value=True), \
          patch("handlers.save_job") as save_job, \
          patch("handlers.delete_bid") as delete_bid, \
          patch("handlers.save_account"), \

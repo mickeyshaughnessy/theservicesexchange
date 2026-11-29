@@ -28,6 +28,14 @@ from handlers import (
     update_bid,
     grab_job,
     reject_job,
+    job_ping,
+    deliver_job,
+    request_info,
+    provide_info,
+    cancel_job,
+    report_payment_issue,
+    resolve_payment_issue,
+    respond_dispute,
     get_account_info,
     admin_list_seats,
     admin_get_seat,
@@ -605,6 +613,50 @@ def handle_reject_job(current_user):
     response, status = reject_job(data)
     return flask.jsonify(response), status
 
+def _job_route(handler, current_user):
+    data = flask.request.get_json(silent=True) or {}
+    data['username'] = current_user
+    response, status = handler(data)
+    return flask.jsonify(response), status
+
+# Job lifecycle (docs/job_lifecycle_plan.md). The exchange never moves money.
+
+@app.route('/job_ping', methods=['POST'])
+@token_required
+def handle_job_ping(current_user):
+    return _job_route(job_ping, current_user)
+
+@app.route('/deliver_job', methods=['POST'])
+@app.route('/deliver', methods=['POST'])
+@token_required
+def handle_deliver_job(current_user):
+    return _job_route(deliver_job, current_user)
+
+@app.route('/request_info', methods=['POST'])
+@token_required
+def handle_request_info(current_user):
+    return _job_route(request_info, current_user)
+
+@app.route('/provide_info', methods=['POST'])
+@token_required
+def handle_provide_info(current_user):
+    return _job_route(provide_info, current_user)
+
+@app.route('/cancel_job', methods=['POST'])
+@token_required
+def handle_cancel_job(current_user):
+    return _job_route(cancel_job, current_user)
+
+@app.route('/payment_issue', methods=['POST'])
+@token_required
+def handle_payment_issue(current_user):
+    return _job_route(report_payment_issue, current_user)
+
+@app.route('/payment_issue/resolve', methods=['POST'])
+@token_required
+def handle_payment_issue_resolve(current_user):
+    return _job_route(resolve_payment_issue, current_user)
+
 @app.route('/sign_job', methods=['POST'])
 @token_required
 def handle_sign_job(current_user):
@@ -648,6 +700,15 @@ def handle_file_dispute(current_user, job_id):
     data['username'] = current_user
     data['job_id'] = job_id
     response, status = file_dispute(data)
+    return flask.jsonify(response), status
+
+@app.route('/jobs/<job_id>/dispute/respond', methods=['POST'])
+@token_required
+def handle_respond_dispute(current_user, job_id):
+    data = flask.request.get_json(silent=True) or {}
+    data['username'] = current_user
+    data['job_id'] = job_id
+    response, status = respond_dispute(data)
     return flask.jsonify(response), status
 
 # -----------------------------------------------------------------------------
@@ -1386,7 +1447,7 @@ def admin_resolve_dispute_route(dispute_id):
     if not hmac.compare_digest(flask.request.headers.get('X-Admin-Key', ''), _ADMIN_KEY):
         return flask.jsonify({"error": "Unauthorized"}), 401
     data = flask.request.get_json() or {}
-    response, status = admin_resolve_dispute(dispute_id, data)
+    response, status = admin_resolve_dispute(dispute_id, data, admin='admin-key')
     return flask.jsonify(response), status
 
 # -----------------------------------------------------------------------------
