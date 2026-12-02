@@ -9,7 +9,7 @@
     <script src='https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.js'></script>
     <link href='https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.css' rel='stylesheet' />
     <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=Roboto&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=25">
+    <link rel="stylesheet" href="styles.css?v=32">
     <style>
         .simulation-toggle {
             background: rgba(255,255,0,0.05);
@@ -90,32 +90,49 @@
         html.rse-embed .footer { display: none !important; }
         html.rse-embed body { padding-top: 0; }
     </style>
-    <nav class="navbar navbar-expand-lg navbar-dark">
+    <nav class="navbar navbar-expand-xl navbar-dark">
         <div class="container">
             <a class="navbar-brand" href="/index.html">The RSE</a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
                 <span class="navbar-toggler-icon"></span>
             </button>
             <div class="collapse navbar-collapse" id="navbarNav">
-                <ul class="navbar-nav ms-auto align-items-lg-center">
+                <ul class="navbar-nav ms-auto align-items-xl-center">
                     <li class="nav-item"><a class="nav-link" href="/index.html">Home</a></li>
                     <li class="nav-item"><a class="nav-link" href="/index.html?open=bid">Get Something</a></li>
                     <li class="nav-item"><a class="nav-link" href="/hiring.html">Hiring</a></li>
                     <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
-                        <ul class="dropdown-menu dropdown-menu-dark" aria-labelledby="navMore">
-                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
-                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
-                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
-                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
-                            <li><a class="dropdown-item" href="/about.html">About</a></li>
-                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
-                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
-                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                        <a class="nav-link dropdown-toggle" href="#" id="navInvestors" role="button" data-bs-toggle="dropdown" aria-expanded="false">Investors</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navInvestors">
                             <li><a class="dropdown-item" href="/summary.html">Summary</a></li>
                             <li><a class="dropdown-item" href="/investors.html">Investors</a></li>
                             <li><a class="dropdown-item" href="/business_plan.html">Business Plan</a></li>
+                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navApi" role="button" data-bs-toggle="dropdown" aria-expanded="false">API</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navApi">
+                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
+                            <li><a class="dropdown-item" href="/arazzo.html">Arazzo</a></li>
+                            <li><a class="dropdown-item" href="/openapi.yaml">OpenAPI</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle active" href="#" id="navExamples" role="button" data-bs-toggle="dropdown" aria-expanded="false">Examples</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navExamples">
+                            <li><a class="dropdown-item active" href="/examples.html" aria-current="page">Examples</a></li>
+                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
+                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navMore">
+                            <li><a class="dropdown-item" href="/about.html">About</a></li>
                             <li><a class="dropdown-item" href="/feedback.html">Feedback</a></li>
+                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
                         </ul>
                     </li>
                 </ul>

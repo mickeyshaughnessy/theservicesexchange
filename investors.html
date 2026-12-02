@@ -13,7 +13,7 @@
     <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="styles.css?v=27" rel="stylesheet">
+    <link href="styles.css?v=32" rel="stylesheet">
     <title>Invest — The RSE</title>
     <style>
         /* Lighter body copy for contrast on deep navy panels */
@@ -830,36 +830,53 @@
 </head>
 <body class="inv-page">
     <a class="skip-link" href="#main-content">Skip to content</a>
-    <nav class="navbar navbar-expand-lg navbar-dark">
+    <nav class="navbar navbar-expand-xl navbar-dark">
         <div class="container">
             <a class="navbar-brand" href="/index.html">The RSE</a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
                 <span class="navbar-toggler-icon" aria-hidden="true"></span>
             </button>
             <div class="collapse navbar-collapse" id="navbarNav">
-                <ul class="navbar-nav ms-auto align-items-lg-center">
+                <ul class="navbar-nav ms-auto align-items-xl-center">
                     <li class="nav-item"><a class="nav-link" href="/index.html">Home</a></li>
                     <li class="nav-item"><a class="nav-link" href="/index.html?open=bid">Get Something</a></li>
                     <li class="nav-item"><a class="nav-link" href="/hiring.html">Hiring</a></li>
                     <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle active" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
-                        <ul class="dropdown-menu dropdown-menu-dark" aria-labelledby="navMore">
-                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
-                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
-                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
-                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
-                            <li><a class="dropdown-item" href="/about.html">About</a></li>
-                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
-                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
-                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                        <a class="nav-link dropdown-toggle active" href="#" id="navInvestors" role="button" data-bs-toggle="dropdown" aria-expanded="false">Investors</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navInvestors">
                             <li><a class="dropdown-item" href="/summary.html">Summary</a></li>
                             <li><a class="dropdown-item active" href="/investors.html" aria-current="page">Investors</a></li>
                             <li><a class="dropdown-item" href="/business_plan.html">Business Plan</a></li>
+                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navApi" role="button" data-bs-toggle="dropdown" aria-expanded="false">API</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navApi">
+                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
+                            <li><a class="dropdown-item" href="/arazzo.html">Arazzo</a></li>
+                            <li><a class="dropdown-item" href="/openapi.yaml">OpenAPI</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navExamples" role="button" data-bs-toggle="dropdown" aria-expanded="false">Examples</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navExamples">
+                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
+                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
+                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navMore">
+                            <li><a class="dropdown-item" href="/about.html">About</a></li>
                             <li><a class="dropdown-item" href="/feedback.html">Feedback</a></li>
+                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
                         </ul>
                     </li>
                 </ul>
-                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-lg-3 mt-2 mt-lg-0">
+                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-xl-3 mt-2 mt-xl-0">
                     <div id="accountDropdown" class="account-dropdown" style="display: none;">
                         <button class="account-btn" type="button"><span id="accountUsername">Account</span> ▼</button>
                         <div class="account-window">
@@ -892,19 +909,14 @@
             <p class="inv-kicker">Investor overview</p>
             <h1>How The RSE works — and how it earns</h1>
             <p class="lede">
-                The exchange records the price of a job. It does not hold the money, and it does not take a cut.
-                Revenue follows density: seats, hardware, attention, franchises, Hyperion fees, insurance, design.
-                The <a href="#hyperion">Hyperion Fund</a> buys automation-ready, income-producing businesses. Permanent capital; preferred rights that deepen with the network.
-                <a href="payments.html">Why there is no escrow and no take</a>.
+                The exchange records the price of a job. It does not hold the money, and the take-rate is zero.
+                The model earns from seats, hardware, attention, franchises, Hyperion fees, insurance, and design.
+                The <a href="#hyperion">Hyperion Fund</a> buys automation-ready income businesses. Principal stays in the fund.
             </p>
             <div class="inv-cta-row">
                 <a class="btn btn-primary btn-lg" href="https://x.com/RobotServicesX" target="_blank" rel="noopener">Connect on X</a>
-                <a class="btn btn-primary btn-lg" href="https://x.com/RobotServicesX" target="_blank" rel="noopener">@RobotServicesX</a>
                 <a class="btn btn-outline-light btn-lg" href="mailto:therobotservicesexchange@proton.me">Email</a>
-                <a class="btn btn-outline-light btn-lg" href="#streams">Revenue streams</a>
-                <a class="btn btn-outline-light btn-lg" href="#projections">15-year model</a>
                 <a class="btn btn-outline-light btn-lg" href="business_plan.html">Business Plan</a>
-                <a class="btn btn-outline-light btn-lg" href="#hyperion">Hyperion Fund</a>
             </div>
             <nav class="inv-toc" aria-label="Page sections">
                 <a href="#snapshot">Live snapshot</a>
@@ -955,7 +967,7 @@
         <div class="container">
             <h2>Revenue streams</h2>
             <p class="inv-stream-lede">
-                Seven earning streams. The job itself is not one of them: no escrow, and the take-rate is zero.
+                The job is recorded. It is not revenue: no escrow, and the take-rate is zero.
                 Seat issuance is the bulk of modeled revenue (base peak near $12.5T in 2035 at $25k × 500M new seats).
                 Figures follow the <a href="#projections">Projections</a> dials.
             </p>

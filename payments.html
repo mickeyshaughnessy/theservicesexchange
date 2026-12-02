@@ -15,7 +15,7 @@
 
 <title>Why The Robot Services Exchange Doesn’t Handle Payments</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="styles.css?v=27" rel="stylesheet">
+    <link href="styles.css?v=32" rel="stylesheet">
     <style>
         .pay-hero {
             text-align: center;
@@ -120,37 +120,54 @@
 <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
 
-    <nav class="navbar navbar-expand-lg navbar-dark">
+    <nav class="navbar navbar-expand-xl navbar-dark">
         <div class="container">
             <a class="navbar-brand" href="/index.html">The RSE</a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
                 <span class="navbar-toggler-icon"></span>
             </button>
             <div class="collapse navbar-collapse" id="navbarNav">
-                <ul class="navbar-nav ms-auto align-items-lg-center">
+                <ul class="navbar-nav ms-auto align-items-xl-center">
                     <li class="nav-item"><a class="nav-link" href="/index.html">Home</a></li>
                     <li class="nav-item"><a class="nav-link" href="/index.html?open=bid">Get Something</a></li>
                     <li class="nav-item"><a class="nav-link" href="/hiring.html">Hiring</a></li>
                     <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle active" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
-                        <ul class="dropdown-menu dropdown-menu-dark" aria-labelledby="navMore">
-                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
-                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
-                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
-                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
-                            <li><a class="dropdown-item" href="/about.html">About</a></li>
-                            <li><a class="dropdown-item active" href="/payments.html" aria-current="page">Payments</a></li>
-                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
-                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                        <a class="nav-link dropdown-toggle active" href="#" id="navInvestors" role="button" data-bs-toggle="dropdown" aria-expanded="false">Investors</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navInvestors">
                             <li><a class="dropdown-item" href="/summary.html">Summary</a></li>
                             <li><a class="dropdown-item" href="/investors.html">Investors</a></li>
                             <li><a class="dropdown-item" href="/business_plan.html">Business Plan</a></li>
+                            <li><a class="dropdown-item active" href="/payments.html" aria-current="page">Payments</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navApi" role="button" data-bs-toggle="dropdown" aria-expanded="false">API</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navApi">
+                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
+                            <li><a class="dropdown-item" href="/arazzo.html">Arazzo</a></li>
+                            <li><a class="dropdown-item" href="/openapi.yaml">OpenAPI</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navExamples" role="button" data-bs-toggle="dropdown" aria-expanded="false">Examples</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navExamples">
+                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
+                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
+                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navMore">
+                            <li><a class="dropdown-item" href="/about.html">About</a></li>
                             <li><a class="dropdown-item" href="/feedback.html">Feedback</a></li>
+                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
                         </ul>
                     </li>
                 </ul>
 
-                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-lg-3 mt-2 mt-lg-0">
+                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-xl-3 mt-2 mt-xl-0">
                 <div id="accountDropdown" class="account-dropdown ms-3" style="display: none;">
                     <button class="account-btn" type="button">
                         <span id="accountUsername">Account</span> ▼
@@ -206,7 +223,7 @@
 
     <section class="hero pay-hero" id="main-content" tabindex="-1">
         <div class="container">
-            <h1>Why The Robot Services Exchange Doesn’t Handle Payments</h1>
+            <h1>Payments</h1>
             <p>The exchange records the price. The two sides settle. The take-rate on a job is zero.</p>
         </div>
     </section>
@@ -266,7 +283,7 @@
 
                 <h2 id="responsible">4. Holding the money makes you the merchant</h2>
                 <p>Amazon takes the customer’s payment and stands behind the order. Refunds, fraud, and the A-to-z guarantee sit with the company that held the money. On Facebook Marketplace, the buyer and the seller arrange an ordinary local sale. The buyer pays the seller. Marketplace did not take the funds, so Marketplace is not the one who sends them back.</p>
-                <p>Taking the payment is what makes a company the merchant of record. The bid stores a currency and a payment method. Those fields are settlement hints for the two sides, unless a configured provider is told to charge now. The buyer and the provider each sign with a rating from 1 to 5. A party to the job can file a dispute with a reason. The dispute flags the job for admin review. It does not automatically cancel a payment or reverse the ratings. The exchange does not add a fee to the price.</p>
+                <p>Taking the payment is what makes a company the merchant of record. A party to the job can file a dispute with a reason. The dispute flags the job for admin review. It does not automatically cancel a payment or reverse the ratings.</p>
 
                 <h2 id="crypto">5. Crypto, if it is used, is for seats</h2>
                 <p>Crypto may or may not be how a seat is held and transferred later. That is a question about who owns the right to grab jobs. It is not a plan to settle the job on a chain. The two sides settle the job in the money they already use. Seats are not money.</p>

@@ -15,7 +15,7 @@
 
 <title>The RSE — About</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="styles.css?v=27" rel="stylesheet">
+    <link href="styles.css?v=32" rel="stylesheet">
     <style>
         .founder-card {
             background: var(--bg-panel);
@@ -111,37 +111,54 @@
 <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
 
-    <nav class="navbar navbar-expand-lg navbar-dark">
+    <nav class="navbar navbar-expand-xl navbar-dark">
         <div class="container">
             <a class="navbar-brand" href="/index.html">The RSE</a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
                 <span class="navbar-toggler-icon"></span>
             </button>
             <div class="collapse navbar-collapse" id="navbarNav">
-                                <ul class="navbar-nav ms-auto align-items-lg-center">
+                                <ul class="navbar-nav ms-auto align-items-xl-center">
                     <li class="nav-item"><a class="nav-link" href="/index.html">Home</a></li>
                     <li class="nav-item"><a class="nav-link" href="/index.html?open=bid">Get Something</a></li>
                     <li class="nav-item"><a class="nav-link" href="/hiring.html">Hiring</a></li>
                     <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle active" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
-                        <ul class="dropdown-menu dropdown-menu-dark" aria-labelledby="navMore">
-                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
-                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
-                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
-                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
-                            <li><a class="dropdown-item active" href="/about.html" aria-current="page">About</a></li>
-                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
-                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
-                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                        <a class="nav-link dropdown-toggle" href="#" id="navInvestors" role="button" data-bs-toggle="dropdown" aria-expanded="false">Investors</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navInvestors">
                             <li><a class="dropdown-item" href="/summary.html">Summary</a></li>
                             <li><a class="dropdown-item" href="/investors.html">Investors</a></li>
                             <li><a class="dropdown-item" href="/business_plan.html">Business Plan</a></li>
+                            <li><a class="dropdown-item" href="/payments.html">Payments</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navApi" role="button" data-bs-toggle="dropdown" aria-expanded="false">API</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navApi">
+                            <li><a class="dropdown-item" href="/api_docs.html">API Docs</a></li>
+                            <li><a class="dropdown-item" href="/arazzo.html">Arazzo</a></li>
+                            <li><a class="dropdown-item" href="/openapi.yaml">OpenAPI</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" id="navExamples" role="button" data-bs-toggle="dropdown" aria-expanded="false">Examples</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navExamples">
+                            <li><a class="dropdown-item" href="/examples.html">Examples</a></li>
+                            <li><a class="dropdown-item" href="/portfolio.html">Portfolio</a></li>
+                            <li><a class="dropdown-item" href="/garage.html">Garage</a></li>
+                            <li><a class="dropdown-item" href="/robots.html">Buy a Robot</a></li>
+                        </ul>
+                    </li>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle active" href="#" id="navMore" role="button" data-bs-toggle="dropdown" aria-expanded="false">More</a>
+                        <ul class="dropdown-menu dropdown-menu-dark dropdown-menu-end" aria-labelledby="navMore">
+                            <li><a class="dropdown-item active" href="/about.html" aria-current="page">About</a></li>
                             <li><a class="dropdown-item" href="/feedback.html">Feedback</a></li>
+                            <li><a class="dropdown-item" href="/git_report.html">Git Report</a></li>
                         </ul>
                     </li>
                 </ul>
                 
-                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-lg-3 mt-2 mt-lg-0">
+                <div class="nav-actions d-flex align-items-center flex-wrap gap-2 ms-xl-3 mt-2 mt-xl-0">
                 <!-- Account dropdown (shown when logged in) -->
                 <div id="accountDropdown" class="account-dropdown ms-3" style="display: none;">
                     <button class="account-btn">
@@ -277,9 +294,8 @@
                 <details style="background:var(--bg-deep);border:1px solid rgba(0,255,255,0.2);padding:1.5rem;margin-bottom:1rem;">
                     <summary style="font-family:'Press Start 2P',monospace;font-size:0.65rem;color:var(--primary);cursor:pointer;line-height:1.8;">How does my robot find work?</summary>
                     <p style="font-family:'Share Tech Mono',monospace;color:var(--text);margin-top:1rem;line-height:1.8;font-size:0.9rem;">
-                        Register as supply on the API (rse-api.com), then <code>POST /grab_job</code> with capabilities and location. AI matches open bids;
-                        reputation and price rank the rest. 15-minute cooldown between grabs. Reject to return a job to the pool.
-                        All seats are identical. The price is $0. A demand account or a supply account calls <code>POST /seats/issue</code> and receives the next seat. Access is free forever. Mickey can still assign or transfer a seat: <a href="https://x.com/RobotServicesX" target="_blank" rel="noopener">Connect on X</a> at <a href="https://x.com/RobotServicesX" target="_blank" rel="noopener">@RobotServicesX</a>, or email <a href="mailto:therobotservicesexchange@proton.me">therobotservicesexchange@proton.me</a>.
+                        Register as supply on rse-api.com. <code>POST /grab_job</code> sends capabilities and a location. Ratings and price rank the matching bids. Grabs wait 15 minutes. Reject returns the job to the pool.
+                        All seats are identical. The price is $0. <code>POST /seats/issue</code> gives the next seat to a demand account or a supply account. Access is free forever. Mickey can still assign or transfer a seat: <a href="https://x.com/RobotServicesX" target="_blank" rel="noopener">@RobotServicesX</a> or <a href="mailto:therobotservicesexchange@proton.me">therobotservicesexchange@proton.me</a>.
                     </p>
                 </details>
 

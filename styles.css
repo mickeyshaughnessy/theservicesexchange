@@ -264,15 +264,20 @@ a:hover {
     max-width: 36rem;
 }
 
+.navbar > .container {
+    max-width: 1280px;
+}
+
 .navbar-nav .nav-link {
     font-family: 'Share Tech Mono', monospace;
     color: var(--text) !important;
     font-weight: normal;
-    font-size: 0.95rem;
-    transition: all 0.2s ease;
-    padding: 0.5rem 1rem;
+    font-size: 0.82rem;
+    transition: color 0.2s ease, text-shadow 0.2s ease;
+    padding: 0.45rem 0.55rem;
     text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
 }
 
 .navbar-nav .nav-link:hover,
@@ -2984,6 +2989,21 @@ section[style*="background:#f"],
     border: 1px solid rgba(0,255,255,0.35);
     border-radius: 0;
     box-shadow: 0 0 20px rgba(0,255,255,0.2);
+    min-width: 12.5rem;
+}
+
+@media (max-width: 1199.98px) {
+    .navbar .dropdown-menu {
+        position: static !important;
+        transform: none !important;
+        inset: auto !important;
+        float: none;
+        border: none;
+        box-shadow: none;
+        background: transparent;
+        padding: 0 0 0.35rem 0.5rem;
+        margin: 0;
+    }
 }
 
 .navbar .dropdown-item {
@@ -3430,18 +3450,18 @@ section[style*="background:#f"],
 
 .demand-catalog {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
     margin-top: 0.5rem;
 }
 
 .demand-catalog-link {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     background: var(--bg-panel);
-    border: 1px solid var(--primary);
-    padding: 16px 14px;
+    border: 1px solid rgba(0, 255, 255, 0.45);
+    padding: 12px 12px;
     text-decoration: none;
     color: var(--text);
     font-family: 'Share Tech Mono', monospace;
@@ -3468,6 +3488,12 @@ section[style*="background:#f"],
     text-transform: none;
     color: var(--text-dim);
     line-height: 1.35;
+}
+
+@media (max-width: 1100px) {
+    .demand-catalog {
+        grid-template-columns: repeat(3, 1fr);
+    }
 }
 
 @media (max-width: 992px) {
